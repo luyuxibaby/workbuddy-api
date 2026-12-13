@@ -112,6 +112,14 @@ func SaveAuth(authDir string, r Result) (string, error) {
 		return "", err
 	}
 	fp := filepath.Join(authDir, "doubao-"+sanitizeUID(r.UID)+".json")
+	// 覆盖前先备份旧凭据（对齐 auths/ 下其它渠道的 .bak 约定）。
+	//
+	// 豆包凭据只能靠扫码获取，重扫成本高；万一覆盖写坏了还能从 .bak 找回。
+	// ⚠️ 加载器的 `doubao-*.json` glob **不匹配** .json.bak，
+	// 故备份文件不会被误当成有效凭据加载。
+	if old, err := os.ReadFile(fp); err == nil && len(old) > 0 {
+		_ = os.WriteFile(fp+".bak", old, 0o600)
+	}
 	tmp := fp + ".tmp"
 	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
 		return "", err

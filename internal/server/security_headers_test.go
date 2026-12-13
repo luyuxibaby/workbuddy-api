@@ -21,7 +21,11 @@ func TestSecurityHeadersOnHTML(t *testing.T) {
 	want := map[string]string{
 		"X-Content-Type-Options":       "nosniff",
 		"X-Frame-Options":              "DENY",
-		"Referrer-Policy":              "no-referrer",
+		// same-origin（不是 no-referrer）：面板的写操作要能溯源，
+		// no-referrer 会让所有同源请求的 Referer 都为空 ——
+		// 实测 2026-12-13 只能靠 UA 区分浏览器与脚本。
+		// 跨源时仍只发 origin，不泄漏本机路径。
+		"Referrer-Policy":              "same-origin",
 		"Cross-Origin-Opener-Policy":   "same-origin",
 		"Cross-Origin-Resource-Policy": "same-origin",
 	}

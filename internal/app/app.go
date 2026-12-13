@@ -1806,10 +1806,22 @@ func (a *App) RemoveAccount(uid string) error {
 		return fmt.Errorf("unknown account %s", uid)
 	}
 	if au.FilePath != "" {
-		_ = os.Remove(au.FilePath)
+		// ⚠️ **不直接删，改成移到 .bak**。
+		//
+		// 删除凭据是**不可逆**的，而豆包这类渠道的凭据只能靠扫码获取
+		// （重扫一次成本很高）。实测 2026-12-13：面板上连续误删 3 个豆包
+		// 账号后，凭据彻底消失、无从恢复 —— 其它渠道的 auths/*.json.bak
+		// 是历史遗留的备份，豆包（本仓新增渠道）没有这层保险。
+		//
+		// 移到 .json.bak 后：① 误删可人工改名恢复；② 加载器的
+		// `<prefix>-*.json` glob **不匹配** .json.bak，故不会被误当有效凭据。
+		if err := os.Rename(au.FilePath, au.FilePath+".bak"); err != nil {
+			// 改名失败（跨设备/被占用）时退回删除 —— 不能因为备份失败就不删。
+			_ = os.Remove(au.FilePath)
+		}
 	}
 	rt.Pool.Remove(uid)
-	log.Printf("已删除账号 %s", shortUID(uid))
+	log.Printf("已删除账号 %s（凭据已移至 .bak，可改名恢复）", shortUID(uid))
 	return nil
 }
 

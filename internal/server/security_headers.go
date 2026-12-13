@@ -65,7 +65,14 @@ func SecurityHeaders(next http.Handler, logf func(format string, args ...any)) h
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")
-		h.Set("Referrer-Policy", "no-referrer")
+		// Referrer-Policy：同源带完整 URL、跨源只带 origin、https→http 不带。
+		//
+		// 为什么不是 no-referrer：面板的写操作（删除账号等）需要溯源，
+		// 而 no-referrer 会让**所有**面板请求的 Referer 都是空 ——
+		// 实测 2026-12-13 就是这样，只能靠 UA 区分浏览器与脚本。
+		// same-origin 保留同源溯源能力，同时跨源时仍不泄漏本机路径
+		// （跨源只发 origin），安全面不比 no-referrer 更宽。
+		h.Set("Referrer-Policy", "same-origin")
 		// 这台程序默认监听环回；若用户改成局域网监听并设了 API-Key，
 		// 浏览器直连聊天页会把该 origin 暴露给 Referer。
 		h.Set("Cross-Origin-Opener-Policy", "same-origin")
