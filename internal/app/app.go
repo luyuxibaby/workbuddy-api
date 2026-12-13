@@ -1126,6 +1126,15 @@ func (a *App) GetDoubaoAutoLoginStatus() map[string]any {
 	if err != nil {
 		out["error"] = err.Error()
 	}
+	// 登录进度（已捕获字段 / 尚缺核心字段 / 已等待秒数）。
+	//
+	// 为什么必须透出：登录要等用户扫码，最长 10 分钟。
+	// 只报「请扫码」时用户无从判断卡在哪一步 —— 有了缺字段清单，
+	// 一眼就能看出「还没扫」还是「扫了没生效」。
+	captured, missing, waited := sess.Progress()
+	out["captured"] = captured
+	out["missing"] = missing
+	out["waited"] = waited
 	if r, ok := sess.Result(); ok {
 		out["uid"] = r.UID
 		out["nickname"] = r.Nickname

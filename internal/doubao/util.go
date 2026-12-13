@@ -23,6 +23,9 @@ func timeNowNano() int64 { return time.Now().UnixNano() }
 // timeNowUnix 当前秒级时间戳。
 func timeNowUnix() int64 { return time.Now().Unix() }
 
+// timeNowUnixMilli 当前毫秒级时间戳（用于绕上游缓存的 `_t` 参数）。
+func timeNowUnixMilli() int64 { return time.Now().UnixMilli() }
+
 // readAllLimited 读取最多 n 字节。
 func readAllLimited(r io.Reader, n int64) []byte {
 	raw, _ := io.ReadAll(io.LimitReader(r, n))

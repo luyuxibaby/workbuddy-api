@@ -43,6 +43,26 @@ type AutoSession struct {
 	status  string // pending / success / failed / cancelled
 	err     error
 	result  Result
+
+	// captured 已捕获到的 Cookie 字段名（供前端实时展示扫码进度）。
+	captured []string
+	// missingCore 尚缺的核心字段名。
+	missingCore []string
+	// startedAt 会话开始时刻（前端据此显示已等待时长）。
+	startedAt time.Time
+}
+
+// Progress 返回登录进度（已捕获字段 / 尚缺核心字段 / 已等待秒数）。
+//
+// 为什么需要：登录要等用户扫码，**最长 10 分钟**。
+// 只显示「请扫码」时用户无从判断是「还没扫」「扫了没生效」还是「已成功但前端没刷新」，
+// 只能干等到超时。有了缺字段清单，用户一眼就能看出卡在哪。
+func (s *AutoSession) Progress() (captured, missing []string, waited int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.captured...),
+		append([]string(nil), s.missingCore...),
+		int(time.Since(s.startedAt).Seconds())
 }
 
 // Status 当前状态。
@@ -85,7 +105,7 @@ func AutoLogin(authDir string, onSaved func(Result)) (*AutoSession, error) {
 		return nil, err
 	}
 
-	s := &AutoSession{browser: browser, cancel: cancel, status: "pending"}
+	s := &AutoSession{browser: browser, cancel: cancel, status: "pending", startedAt: time.Now()}
 
 	go func() {
 		defer cancel()
@@ -122,8 +142,12 @@ func AutoLogin(authDir string, onSaved func(Result)) (*AutoSession, error) {
 				//
 				// 只有**核心四项齐备**才值得试：Cookie 常常分批种下，
 				// 过早验证会拿到「游客会话」并误报失败日志。
+				s.setProgress(cookie)
 				if !doubao.CookieReady(cookie) {
-					log.Printf("豆包自动登录：捕获到 Cookie，但核心字段尚未齐备，继续等待…")
+					// 诊断信息要能直接看出「缺哪几个」——
+					// 只说「尚未齐备」时用户无从判断是没扫码还是扫码没成功。
+					log.Printf("豆包自动登录：捕获到 Cookie（%s），但核心字段尚未齐备（缺 %s），继续等待…",
+						describeCookie(cookie), describeMissing(cookie))
 				} else {
 					r, verr := Validate(cookie)
 					if verr == nil {
@@ -160,7 +184,9 @@ func AutoLogin(authDir string, onSaved func(Result)) (*AutoSession, error) {
 		case sawCookie && lastErr != nil:
 			msg = fmt.Sprintf("等待登录超时：检测到会话 Cookie，但未通过上游验证（%v）。请确认已在弹出的浏览器窗口中完成登录（扫码/手机号）", lastErr)
 		case sawCookie:
-			msg = "等待登录超时：检测到会话 Cookie，但核心字段始终未齐备。请确认已在弹出的浏览器窗口中完成登录（扫码/手机号）"
+			msg = "等待登录超时：检测到会话 Cookie（" + describeCookie(lastCookie) +
+				"），但核心字段始终未齐备（缺 " + describeMissing(lastCookie) +
+				"）。请确认已在弹出的浏览器窗口中完成登录（扫码/手机号）"
 		case lastErr != nil:
 			msg = fmt.Sprintf("等待登录超时：%v", lastErr)
 		default:
@@ -214,4 +240,79 @@ func currentCookie(ctx context.Context, browser *cdp.Browser) (string, error) {
 func (s *AutoSession) Cancel() {
 	s.setStatus("cancelled", nil)
 	s.cancel()
+}
+
+// describeCookie 列出 Cookie 串里已捕获到的字段名（不含值）。
+//
+// 只列名字不列值 —— 值是凭据，绝不能进日志。
+func describeCookie(cookie string) string {
+	if strings.TrimSpace(cookie) == "" {
+		return "无"
+	}
+	var names []string
+	for _, part := range strings.Split(cookie, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		name, _, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		names = append(names, strings.TrimSpace(name))
+	}
+	if len(names) == 0 {
+		return "无"
+	}
+	return strings.Join(names, ",")
+}
+
+// describeMissing 列出缺失的核心字段名。
+func describeMissing(cookie string) string {
+	var missing []string
+	for _, name := range doubao.CoreCookieNames {
+		if doubao.ExtractCookieValue(cookie, name) == "" {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) == 0 {
+		return "无"
+	}
+	return strings.Join(missing, ",")
+}
+
+// setProgress 记录当前捕获到的字段与尚缺的核心字段。
+func (s *AutoSession) setProgress(cookie string) {
+	s.mu.Lock()
+	s.captured = cookieFieldNames(cookie)
+	s.missingCore = missingCoreFields(cookie)
+	s.mu.Unlock()
+}
+
+// cookieFieldNames 列出 Cookie 串里的字段名（不含值）。
+func cookieFieldNames(cookie string) []string {
+	var names []string
+	for _, part := range strings.Split(cookie, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		name, _, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		names = append(names, strings.TrimSpace(name))
+	}
+	return names
+}
+
+// missingCoreFields 列出缺失的核心字段名。
+func missingCoreFields(cookie string) []string {
+	var missing []string
+	for _, name := range doubao.CoreCookieNames {
+		if doubao.ExtractCookieValue(cookie, name) == "" {
+			missing = append(missing, name)
+		}
+	}
+	return missing
 }

@@ -233,6 +233,24 @@ func deriveIdentity(uid string) *deviceIdentity {
 	}
 }
 
+// buildCampaignQuery 构造活动/签到类接口的 query 参数。
+//
+// ⚠️ 对齐 dsh-doubao-signin 的 buildCampaignQuery（web 分支）。
+// 缺这些参数时上游会按错的形态判定登录态 → 回 710012001。
+func buildCampaignQuery(id *deviceIdentity) string {
+	q := url.Values{}
+	for k, v := range campaignCommonParams {
+		q.Set(k, v)
+	}
+	if id != nil {
+		q.Set("web_id", id.WebID)
+		q.Set("tea_uuid", id.TeaUUID)
+	}
+	// _t 绕上游缓存。
+	q.Set("_t", strconv.FormatInt(timeNowUnixMilli(), 10))
+	return q.Encode()
+}
+
 // buildQuery 构造对话请求的 query 参数。
 //
 // 参数集对齐 dsh-doubao-signin 的 buildDirectQuery：
@@ -361,11 +379,22 @@ func (c *Client) CheckinStatusReport(a *auth.Auth) (SigninState, error) {
 	}
 	body, _ := json.Marshal(map[string]any{"campaign_group_code": CampaignScene})
 
-	status, raw, err := c.do(context.Background(), http.MethodPost, EpCampaignDetail, cookie, map[string]string{
-		"content-type": "application/json",
-		"referer":      "https://www.doubao.com/pc/agent-explore",
-		"user-agent":   SamanthaUA,
-	}, body)
+	// ⚠️ **必须带 query 参数**（对齐 dsh-doubao-signin 的 detailCampaignUrl）：
+	// 缺 pc_version / doubao_pc_version / web_id 等时，服务端会按错的形态
+	// 判定登录态 → 回 710012001「登录已过期」（**明明 Cookie 是好的**）。
+	// 实测 2026-12-13：缺 query 时签到状态查询恒报「登录已过期」。
+	query := buildCampaignQuery(c.identity(a))
+	status, raw, err := c.do(context.Background(), http.MethodPost,
+		EpCampaignDetail+"?"+query, cookie, map[string]string{
+			"content-type": "application/json",
+			"accept":       "application/json, text/plain, */*",
+			"referer":      CampaignReferer,
+			"user-agent":   SamanthaUA,
+			// CSRF 令牌 + Agw-Js-Conv：活动接口的必备头
+			// （对齐 dsh-doubao-signin 的 campaignHeaders）。
+			"x-tt-passport-csrf-token": ExtractCookieValue(cookie, "passport_csrf_token"),
+			"Agw-Js-Conv":               "str",
+		}, body)
 	if err != nil {
 		return SigninState{}, err
 	}
@@ -392,6 +421,16 @@ func (c *Client) CheckinStatusReport(a *auth.Auth) (SigninState, error) {
 	// 业务错误码（HTTP 仍 200）：按 Classify 分类，
 	// 让频控/风控也能进账号冷却状态机，而不是一律当客户端错误。
 	if env.Code != nil && *env.Code != 0 {
+		// code=2 = "campaign not found"：**该账号没有签到活动**。
+		// 这不是错误 —— 个人版/免费账号本就没有「每日签到」任务
+		// （实测 2026-12-13：usr_type=5 的账号查签到恒回 code=2）。
+		// 直白告诉用户「这个账号没活动」，比抛「upstream none」有用得多。
+		if *env.Code == 2 {
+			return SigninState{}, &provider.Error{
+				Kind: provider.ErrClient, Status: status,
+				Msg: "该豆包账号没有签到活动（通常是个人版/未开通工作版订阅的账号）",
+			}
+		}
 		return SigninState{}, &provider.Error{
 			Kind: Classify(status, string(raw)), Status: status,
 			Msg: fmt.Sprintf("豆包签到状态查询返回 code=%d: %s", *env.Code, env.Msg),

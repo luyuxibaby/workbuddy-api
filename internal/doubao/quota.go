@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -71,9 +72,10 @@ func (c *Client) fetchQuota(a *auth.Auth) (*quotaSummary, error) {
 	if err != nil {
 		return nil, err
 	}
-	status, raw, err := c.do(context.Background(), http.MethodPost, EpQuota, cookie, map[string]string{
-		"content-type": "application/json",
-	}, []byte("{}"))
+	status, raw, err := c.do(context.Background(), http.MethodPost,
+		EpQuota+"?"+buildQuotaQuery(), cookie, map[string]string{
+			"content-type": "application/json",
+		}, []byte("{}"))
 	if err != nil {
 		return nil, err
 	}
@@ -90,6 +92,22 @@ func (c *Client) fetchQuota(a *auth.Auth) (*quotaSummary, error) {
 		return nil, err
 	}
 	return parseQuotaSummary(raw), nil
+}
+
+// buildQuotaQuery 构造额度端点的 query 参数。
+//
+// ⚠️ **必须带 query** —— 对齐 dsh-doubao-signin 的 getQuota：
+// `?aid=497858&device_platform=web&_t=<时间戳>`。
+// 缺 query 时上游返回 HTTP 200 + **空 data**，表现为「额度恒为 0」，
+// 而账号其实是有额度的（实测 2026-12-13：面板显示 0 积分即此因）。
+//
+// `_t` 是时间戳，用于绕开上游缓存。
+func buildQuotaQuery() string {
+	q := url.Values{}
+	q.Set("aid", ChatAid)
+	q.Set("device_platform", "web")
+	q.Set("_t", strconv.FormatInt(timeNowUnixMilli(), 10))
+	return q.Encode()
 }
 
 // fetchQuotaItems 拉取额度并转成 provider.ResourceItem 列表。

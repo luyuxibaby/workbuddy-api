@@ -1681,6 +1681,17 @@ function startDoubaoPoll() {
         $("doubaoManual").classList.remove("hidden");
       } else if (st.status === "cancelled" || st.status === "idle") {
         stopDoubaoPoll();
+      } else if (st.status === "pending") {
+        // 实时展示扫码进度：缺哪些核心字段 + 已等待多久。
+        //
+        // 为什么必须展示：登录最长等 10 分钟。只显示「请扫码」时，
+        // 用户分不清是「还没扫」「扫了没生效」还是「已成功但没刷新」——
+        // 缺字段清单能一眼看出卡在哪。
+        const missing = Array.isArray(st.missing) ? st.missing : [];
+        const waited = Math.floor((st.waited || 0) / 60 * 10) / 10;
+        $("doubaoStatus").textContent = missing.length
+          ? `浏览器已打开，请扫码登录豆包…（已等待 ${waited} 分钟，尚缺：${missing.join("、")}）`
+          : `浏览器已打开，正在校验登录态…（已等待 ${waited} 分钟）`;
       }
     } catch (e) { /* 忽略瞬时错误 */ }
   }, 2000);

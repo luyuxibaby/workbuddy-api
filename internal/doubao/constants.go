@@ -72,6 +72,9 @@ const (
 
 	// EpBreakStream 停止服务端生成（取消生成时止损，避免继续消耗额度）。
 	EpBreakStream = "/im/message/break_stream_msg"
+
+	// CampaignReferer 活动页 Referer（签到/任务类接口用）。
+	CampaignReferer = "https://www.doubao.com/pc/agent-explore?enter_method=fixed_entry"
 )
 
 // ChatAid 聊天车道的 aid（网页版）。
@@ -94,10 +97,40 @@ const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
 
 // SamanthaUA 活动类接口（签到状态查询）用的桌面端 UA。
 //
-// 官方活动页前端有 `/SamanthaDoubao/` 正则门禁，故 UA 必须带该前缀，
-// 否则请求被活动页侧直接拒。
+// ⚠️ 必须是 **SamanthaDoubao 前缀** —— 豆包活动页前端有
+// `/SamanthaDoubao/` 正则门禁，普通 UA 会被活动页直接拒。
+//
+// ⚠️ 但**活动接口与对话接口用不同的 UA 体系**，别混用：
+//   - 活动/签到类接口：Chrome/… + `SamanthaDoubao/<ver>`（本常量）
+//   - 对话/额度类接口：`DoubaoDesktop/<ver>` + Chrome/…（见 UA）
+//
+// ⚠️ Chrome 版本号必须与实际浏览器**一致**（bdms 的 t.consistent 检测位）。
 const SamanthaUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
 	"(KHTML, like Gecko) Chrome/147.0.7727.149 Safari/537.36 SamanthaDoubao/" + DefaultPCVersion
+
+// 活动接口的公共 query 参数（对齐 dsh-doubao-signin 的 COMMON_PARAMS）。
+//
+// ⚠️ **必须带**：活动接口（campaign/v3/detail 等）缺 query 会被拒，
+// 且缺 pc_version / doubao_pc_version 时服务端会按错的形态判定登录态
+// → 回 710012001「登录已过期」（明明 Cookie 是好的）。
+var campaignCommonParams = map[string]string{
+	"version_code":          "20800",
+	"language":              "zh",
+	"device_platform":       "web",
+	"doubao_device_platform": "web",
+	"aid":                   ChatAid,
+	"real_aid":              ChatAid,
+	"pkg_type":              "release_version",
+	"pc_version":            DefaultPCVersion,
+	"doubao_pc_version":     DefaultPCVersion,
+	"samantha_web":          "1",
+	"web_platform":          "desktop",
+	"use-olympus-account":   "1",
+	"web_tab_id":            "0",
+	"device_id":             "",
+	"region":                "CN",
+	"sys_region":            "CN",
+}
 
 // 核心会话 Cookie 名（缺任何一个都算未登录）。
 var CoreCookieNames = []string{"sessionid", "sessionid_ss", "sid_tt", "uid_tt"}

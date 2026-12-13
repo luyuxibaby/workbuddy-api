@@ -469,3 +469,132 @@ func TestSafeFileSegment(t *testing.T) {
 		t.Errorf("空串应兜底为 default, got %q", got)
 	}
 }
+
+// ===========================================================================
+// 额度/活动接口的 query 参数（修复「额度恒为 0」「误报登录过期」）
+// ===========================================================================
+
+// TestBuildQuotaQuery 额度端点必须带 aid/device_platform/_t。
+//
+// 缺 query 时上游返回 HTTP 200 + **空 data** → 额度恒为 0（面板显示 0 积分），
+// 且登录校验会误判「凭据有效」—— 实测 2026-12-13。
+func TestBuildQuotaQuery(t *testing.T) {
+	q := buildQuotaQuery()
+	for _, key := range []string{"aid=", "device_platform=", "_t="} {
+		if !strings.Contains(q, key) {
+			t.Errorf("额度 query 缺 %q: %s", key, q)
+		}
+	}
+	if !strings.Contains(q, "aid="+ChatAid) {
+		t.Errorf("额度 query 的 aid 不对: %s", q)
+	}
+}
+
+// TestBuildCampaignQuery 活动端点必须带完整公共参数。
+//
+// 缺 pc_version / doubao_pc_version / web_id 等时，服务端按错的形态判定登录态
+// → 回 710012001「登录已过期」（明明 Cookie 是好的）—— 实测 2026-12-13。
+func TestBuildCampaignQuery(t *testing.T) {
+	q := buildCampaignQuery(&deviceIdentity{WebID: "76abc", TeaUUID: "0123456789abcdef"})
+	for _, key := range []string{
+		"aid=", "real_aid=", "version_code=", "language=", "device_platform=",
+		"doubao_device_platform=", "pc_version=", "doubao_pc_version=",
+		"samantha_web=", "web_platform=", "web_id=", "tea_uuid=", "_t=",
+	} {
+		if !strings.Contains(q, key) {
+			t.Errorf("活动 query 缺 %q: %s", key, q)
+		}
+	}
+	if !strings.Contains(q, "web_id=76abc") {
+		t.Errorf("活动 query 的 web_id 不对: %s", q)
+	}
+}
+
+// TestSamanthaUAHasPrefix 活动接口 UA 必须带 SamanthaDoubao 前缀。
+func TestSamanthaUAHasPrefix(t *testing.T) {
+	if !strings.Contains(SamanthaUA, "SamanthaDoubao/") {
+		t.Errorf("活动 UA 缺 SamanthaDoubao 前缀: %s", SamanthaUA)
+	}
+}
+
+// TestQuotaSummaryFromRealResponse 用真实上游响应验证额度解析。
+//
+// 回归背景（2026-12-13）：额度端点缺 query → 返回 HTTP 200 + 空 data
+// → 面板恒显示 0 积分。补上 query 后真实响应形如本用例。
+func TestQuotaSummaryFromRealResponse(t *testing.T) {
+	raw := `{"data":{
+	  "current_subscription":{"display":{"product_name":"个人订阅","short_name":"免费体验"},"status":3},
+	  "enterprise_window_limit_section":{"entitlement_count":0,"window_limit_groups":[]},
+	  "incentive_quota_section":{"entitlement_count":4,"window_limit_groups":[
+	    {"feature_group":"doubao_activity_reward_quota","feature_group_name":"活动赠送额度",
+	     "window_limits":[{"end_time":1798481017221,"item_type":0,"total_amount":"7,400","used_amount":"0","window_type":3}]}]},
+	  "member_info":{"hasActiveSubscription":true,"usr_type":1},
+	  "quota_blance_usage":[{"category":1,"title":"套餐","total_amount":"7,200","used_amount":"0"},
+	                        {"category":3,"title":"赠送","total_amount":"7,400","used_amount":"0"}],
+	  "quota_remaining_amount":"14,600",
+	  "window_limit_section":{"entitlement_count":0,"window_limit_groups":[
+	    {"feature_group":"monthly_quota","window_limits":[
+	      {"end_time":1798480701396,"item_type":1,"total_amount":"7,200","used_amount":"0","window_type":4}]}]}
+	},"code":0,"msg":"","message":""}`
+
+	s := parseQuotaSummary([]byte(raw))
+	if s.Remaining != 14600 {
+		t.Errorf("Remaining = %d, want 14600", s.Remaining)
+	}
+	if len(s.Windows) != 2 {
+		t.Fatalf("窗口数 = %d, want 2（套餐 + 活动赠送）: %+v", len(s.Windows), s.Windows)
+	}
+	// 套餐积分（type=4）与活动赠送额度（type=3）都要在，且带到期时间。
+	var sawMonthly, sawGift bool
+	for _, w := range s.Windows {
+		if w.Type == 4 && w.Total == 7200 && w.ResetsAt == 1798480701 {
+			sawMonthly = true
+		}
+		if w.Type == 3 && w.Total == 7400 && w.ResetsAt == 1798481017 {
+			sawGift = true
+		}
+	}
+	if !sawMonthly {
+		t.Errorf("缺套餐积分窗口: %+v", s.Windows)
+	}
+	if !sawGift {
+		t.Errorf("缺活动赠送额度窗口: %+v", s.Windows)
+	}
+	// 分类余额也要读到（DSH 的 quota_blance_usage）。
+	if len(s.Balances) != 2 {
+		t.Errorf("分类余额数 = %d, want 2: %+v", len(s.Balances), s.Balances)
+	}
+	// 转成 ResourceItem 后要带到期日（供「7 天内临期」提醒）。
+	items := s.toResourceItems()
+	if len(items) == 0 {
+		t.Fatal("toResourceItems 为空")
+	}
+	var sawExpire bool
+	for _, it := range items {
+		if it.ExpireAt != "" {
+			sawExpire = true
+		}
+	}
+	if !sawExpire {
+		t.Errorf("条目缺到期日（临期提醒会失效）: %+v", items)
+	}
+}
+
+// TestQuotaSummaryEmptyForFreeAccount 无额度账号（usr_type=5）不应报错，额度为 0。
+//
+// 实测：个人版免费账号返回 window_limit_section:{} 且无 quota_remaining_amount。
+// 这时返回 0 是**正确**的（账号本来就没工作额度），不是解析失败。
+func TestQuotaSummaryEmptyForFreeAccount(t *testing.T) {
+	raw := `{"data":{"current_subscription":{"display":{"short_name":"免费体验"}},
+	  "enterprise_window_limit_section":{"entitlement_count":0,"window_limit_groups":[]},
+	  "member_info":{"hasActiveSubscription":false,"usr_type":5},
+	  "switch_data":{"show_consumption":true},
+	  "window_limit_section":{}},"code":0,"msg":"","message":""}`
+	s := parseQuotaSummary([]byte(raw))
+	if s.Remaining != 0 {
+		t.Errorf("Remaining = %d, want 0", s.Remaining)
+	}
+	if len(s.Windows) != 0 {
+		t.Errorf("窗口数 = %d, want 0: %+v", len(s.Windows), s.Windows)
+	}
+}
