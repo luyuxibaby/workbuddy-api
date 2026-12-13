@@ -187,8 +187,11 @@ func (w *WebSocket) dispatch(payload []byte) {
 	}
 	if msg.ID == nil {
 		// 事件帧
-		if w.onEvent != nil && msg.Method != "" {
-			w.onEvent(msg.Method, msg.Params)
+		w.mu.Lock()
+		fn := w.onEvent
+		w.mu.Unlock()
+		if fn != nil && msg.Method != "" {
+			fn(msg.Method, msg.Params)
 		}
 		return
 	}
@@ -271,6 +274,16 @@ func (w *WebSocket) Call(method string, params any, timeout time.Duration) (json
 		w.mu.Unlock()
 		return nil, fmt.Errorf("cdp: 命令 %s 超时", method)
 	}
+}
+
+// OnEvent 注册事件回调（收到无 id 的事件帧时触发）。
+//
+// 用于捕获网络请求/响应等 CDP 事件（隐身签到要监听签到接口的响应体）。
+// 回调在读循环 goroutine 里执行，**不得阻塞**（会卡住整条 CDP 连接）。
+func (w *WebSocket) OnEvent(fn func(method string, params json.RawMessage)) {
+	w.mu.Lock()
+	w.onEvent = fn
+	w.mu.Unlock()
 }
 
 // Close 关闭连接。

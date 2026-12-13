@@ -103,6 +103,9 @@ body {
 /* 豆包：豆包品牌色（青蓝偏绿） */
 .btn.primary.alt.doubao { background: #0d9488; border-color: #0d9488; }
 .btn.primary.alt.doubao:hover { background: #0f766e; }
+/* 豆包面板操作按钮（真签名签到 / 豆包之眼）—— 次级风格，不抢主按钮 */
+.btn.doubao { color: #0d9488; border-color: #0d9488; background: transparent; }
+.btn.doubao:hover { background: rgba(13, 148, 136, .1); }
 /* 智谱清言登录弹层步骤列表 */
 .glm-steps { margin: 4px 0 8px; padding-left: 20px; font-size: 13px; line-height: 1.9; }
 .glm-steps code { background: #f0f2f5; padding: 1px 5px; border-radius: 4px; font-size: 12px; }

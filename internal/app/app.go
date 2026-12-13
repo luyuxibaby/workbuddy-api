@@ -1145,6 +1145,122 @@ func (a *App) CancelDoubaoAutoLogin() error {
 	return nil
 }
 
+// DoubaoBrowserCheckin 用无头隐身浏览器 + 官方 bdms.js 真签名完成签到。
+//
+// 与 DoubaoCheckinStatus（只读查询）的分工：
+//   - 只读查询：裸 HTTP 查状态，**不碰领取端点**，可随时调用；
+//   - 真签名签到：借官方页面现场签名 + 真实点击，**执行领取**。
+//
+// 真签名签到会启动浏览器、耗时数十秒，故**只在用户显式触发时执行**，
+// 不进调度器自动跑（裸调领取端点会触发 710010702 并吃掉当天机会）。
+func (a *App) DoubaoBrowserCheckin(uid string) (map[string]any, error) {
+	rt, au := a.findRuntimeAuth(uid)
+	if rt == nil || au == nil || rt.Kind != provider.Doubao {
+		return nil, fmt.Errorf("unknown doubao account %s", uid)
+	}
+	up, ok := rt.Upstream.(*doubao.Client)
+	if !ok {
+		return nil, fmt.Errorf("doubao upstream unavailable")
+	}
+	stateDir := filepath.Dir(a.cfg.StateFile)
+	outcome := up.BrowserCheckin(au, doubao.CheckinOptions{
+		StateDir: stateDir,
+	})
+	res := map[string]any{
+		"ok":       outcome.OK,
+		"state":    outcome.State,
+		"message":  outcome.Message,
+		"reward":   outcome.Reward,
+		"days":     outcome.Days,
+		"code":     outcome.Code,
+		"attempts": outcome.RiskAttemptsToday,
+	}
+	// 签到成功后刷新额度，让面板立刻显示新积分。
+	if outcome.OK {
+		if _, items, err := up.UserResourceDetail(au); err == nil {
+			usable, _ := provider.Summarize(items)
+			rt.Pool.SetCreditDetail(au.UID, usable, 0, 0)
+		}
+	}
+	return res, nil
+}
+
+// DoubaoBrowserCheckinAll 对全部豆包账号串行签到（错峰，避免同秒并发触发 IP 风控）。
+//
+// 串行 + 间隔是必须的：多账号同秒并发签到会显著提高触发 710010702 的概率
+// （服务端按 IP 维度做防猛点）。
+func (a *App) DoubaoBrowserCheckinAll() (map[string]any, error) {
+	rt := a.runtime(provider.Doubao)
+	if rt == nil || rt.Pool == nil {
+		return nil, fmt.Errorf("doubao runtime unavailable")
+	}
+	accounts := rt.Pool.List()
+	if len(accounts) == 0 {
+		return nil, fmt.Errorf("没有已接入的豆包账号")
+	}
+
+	results := make([]map[string]any, 0, len(accounts))
+	okCount := 0
+	for i, acc := range accounts {
+		// 错峰：账号之间间隔（第一个立即执行）。
+		if i > 0 {
+			time.Sleep(doubaoCheckinStagger)
+		}
+		res, err := a.DoubaoBrowserCheckin(acc.UID)
+		if err != nil {
+			results = append(results, map[string]any{
+				"uid": acc.UID, "ok": false, "state": "error", "message": err.Error(),
+			})
+			continue
+		}
+		if res["ok"] == true {
+			okCount++
+		}
+		res["uid"] = acc.UID
+		results = append(results, res)
+	}
+	return map[string]any{
+		"total": len(accounts),
+		"ok":    okCount,
+		"items": results,
+	}, nil
+}
+
+// doubaoCheckinStagger 多账号签到之间的错峰间隔。
+//
+// 18 秒对齐 dsh-doubao-signin 的 DEFAULT_STAGGER_MS —— 同秒并发会
+// 显著提高触发服务端防猛点保护（710010702）的概率。
+const doubaoCheckinStagger = 18 * time.Second
+
+// DoubaoVisionAnalyze 豆包之眼：对图片做视觉理解分析。
+//
+// mode 为识图模式（general/ocr/ui/debug/diff/reverse_prompt/translate/extract_json）。
+// images 为图片 URL 列表（http(s) 直链或 data:image 内联）。
+func (a *App) DoubaoVisionAnalyze(uid, mode string, images []string, question string) (map[string]any, error) {
+	rt, au := a.findRuntimeAuth(uid)
+	if rt == nil || au == nil || rt.Kind != provider.Doubao {
+		return nil, fmt.Errorf("unknown doubao account %s", uid)
+	}
+	up, ok := rt.Upstream.(*doubao.Client)
+	if !ok {
+		return nil, fmt.Errorf("doubao upstream unavailable")
+	}
+	text, err := up.AnalyzeVision(au, doubao.VisionRequest{
+		Mode:     mode,
+		Images:   images,
+		Question: question,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"mode":   doubao.LookupVisionMode(mode).ID,
+		"label":  doubao.LookupVisionMode(mode).Label,
+		"text":   text,
+		"images": len(images),
+	}, nil
+}
+
 // DoubaoCheckinStatus 豆包签到状态（**只读**查询，不领取）。
 //
 // 豆包的签到领取端点有服务端防猛点保护（710010702）：纯网页会话直接领取会
@@ -2550,6 +2666,53 @@ func (a *App) HandleAPI(mux *http.ServeMux) {
 			return
 		}
 		res, err := a.DoubaoCheckinStatus(req.UID)
+		if err != nil {
+			apiError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+	// 真签名签到（无头隐身浏览器 + 官方 bdms.js 现场签名 + 真实点击）。
+	//
+	// 与只读状态查询分开：**这是写操作**（执行领取），
+	// 会启动浏览器、耗时数十秒，故必须由用户显式触发。
+	mux.HandleFunc("POST /api/account/doubao_checkin", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			UID string `json:"uid"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			apiError(w, http.StatusBadRequest, "请求体解析失败")
+			return
+		}
+		res, err := a.DoubaoBrowserCheckin(req.UID)
+		if err != nil {
+			apiError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+	// 全号批量签到（串行错峰 18s，避免同秒并发触发 IP 风控）。
+	mux.HandleFunc("POST /api/account/doubao_checkin_all", func(w http.ResponseWriter, r *http.Request) {
+		res, err := a.DoubaoBrowserCheckinAll()
+		if err != nil {
+			apiError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+	// 豆包之眼：一次性视觉理解（面板/脚本用）。
+	mux.HandleFunc("POST /api/account/doubao_vision", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			UID     string   `json:"uid"`
+			Mode    string   `json:"mode"`
+			Images  []string `json:"images"`
+			Question string  `json:"question"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			apiError(w, http.StatusBadRequest, "请求体解析失败")
+			return
+		}
+		res, err := a.DoubaoVisionAnalyze(req.UID, req.Mode, req.Images, req.Question)
 		if err != nil {
 			apiError(w, http.StatusBadRequest, err.Error())
 			return

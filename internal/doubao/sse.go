@@ -516,6 +516,16 @@ type streamConverter struct {
 	// thinkingIDs 已识别的思考容器 ID（跨帧状态）。
 	thinkingIDs map[string]bool
 
+	// thinkGuard 重复思考循环保护（检测到复读后静音冗余思考，保留正文）。
+	thinkGuard *ThinkingGuard
+	// thinkSuppressed 复读保护已触发（思考不再转发，正文照常）。
+	thinkSuppressed bool
+
+	// conversationID / questionID 上游会话与提问 ID。
+	// 客户端断连时据此发 break_stream_msg 止损（避免上游继续烧额度）。
+	conversationID string
+	questionID     string
+
 	firstChunk bool
 	finishSent bool
 	usage      map[string]any
@@ -531,6 +541,7 @@ func newStreamConverter(model string) *streamConverter {
 		sentText:    map[string]string{},
 		sentThink:   map[string]string{},
 		thinkingIDs: map[string]bool{},
+		thinkGuard:  NewThinkingGuard(),
 		firstChunk:  true,
 	}
 }
@@ -602,6 +613,21 @@ func (sc *streamConverter) emitDelta(w io.Writer, flush func(), key, text, think
 	if text == "" && think == "" {
 		return nil
 	}
+	// ── 重复思考循环保护 ──
+	//
+	// 检测到复读后静音**思考**增量，但**不取消上游** —— 让模型有机会
+	// 正常吐出最终正文（取消会丢掉正文，用户什么也拿不到）。
+	// 正文增量照常转发。
+	if think != "" && !sc.thinkSuppressed {
+		if sc.thinkGuard.Observe(think) {
+			sc.thinkSuppressed = true
+			log.Printf("doubao: 检测到持续重复思考循环，已停止转发冗余思考（正文完整保留）")
+			think = ""
+		}
+	}
+	if text == "" && think == "" {
+		return nil
+	}
 	if err := sc.ensureRole(w, flush); err != nil {
 		return err
 	}
@@ -642,6 +668,14 @@ func (sc *streamConverter) emitDiff(w io.Writer, flush func(), key, text, think 
 	}
 	if dText == "" && dThink == "" {
 		return nil
+	}
+	// 复读保护已触发时不补发思考全文（否则会把被静音的复读内容
+	// 通过 is_finish 兜底路径整段灌回来，等于保护失效）。
+	if sc.thinkSuppressed {
+		dThink = ""
+		if dText == "" {
+			return nil
+		}
 	}
 	if err := sc.ensureRole(w, flush); err != nil {
 		return err
@@ -687,6 +721,17 @@ func (sc *streamConverter) handleFrame(w io.Writer, flush func(), payload []byte
 	ev := parseDoubaoFrame(payload, sc.thinkingIDs)
 	if sc.id == "" {
 		sc.id = fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
+	}
+
+	// 捕获会话/提问 ID —— 客户端中途断连时据此停掉上游生成（止损）。
+	if sc.conversationID == "" || sc.questionID == "" {
+		cid, qid := extractStreamIDs(payload)
+		if sc.conversationID == "" {
+			sc.conversationID = cid
+		}
+		if sc.questionID == "" {
+			sc.questionID = qid
+		}
 	}
 
 	for _, d := range ev.Blocks {
@@ -759,6 +804,19 @@ func (c *Client) Stream(w http.ResponseWriter, r io.Reader, model string) (map[s
 			parseErr = werr
 		}
 	}
+
+	// ── 取消生成止损 ──
+	//
+	// 流**未正常完结**（客户端断连 / 上游中断 / 写下游失败）时，
+	// 上游豆包仍会继续生成并继续扣额度。此时发 break_stream_msg 停掉它。
+	//
+	// 判据是「没走到正常收尾」：正常收尾时 finishSent 已置位且无错误。
+	if !sc.finishSent || parseErr != nil {
+		if acct := AuthOf(r); acct != nil {
+			c.BreakStream(acct, sc.conversationID, sc.questionID)
+		}
+	}
+
 	flush()
 	return sc.usage, parseErr
 }

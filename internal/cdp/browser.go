@@ -44,6 +44,8 @@ type Browser struct {
 	port    int
 	profile string
 	exe     string
+	// keepProfile 关闭时不删除 profile 目录（隐身签到用持久 profile）。
+	keepProfile bool
 }
 
 // Options 启动选项。
@@ -56,6 +58,21 @@ type Options struct {
 	StartURL string
 	// Port 调试端口；0 则自动选空闲端口。
 	Port int
+
+	// ── 隐身模式（反自动化检测）──
+	//
+	// 豆包的 bdms.js 会做一整套自动化检测（webdriver / incognito /
+	// debugger / hook / consistent 等特征位）。要让它认为"这是真人浏览器"，
+	// 启动参数必须与之匹配，否则签到请求会被风控拦（710010702）。
+
+	// Stealth 开启隐身模式（无头 + 反自动化检测）。
+	Stealth bool
+	// Headless 无头运行（Stealth 时默认开启）。false 则用离屏窗口。
+	Headless bool
+	// ExtraArgs 额外命令行参数（覆盖前面的默认值）。
+	ExtraArgs []string
+	// KeepProfile 关闭时不清理 profile 目录（Close 时）。
+	KeepProfile bool
 }
 
 // browserCandidates 按平台给出候选浏览器路径（优先 Edge，Windows 自带）。
@@ -150,14 +167,42 @@ func Launch(ctx context.Context, opts Options) (*Browser, error) {
 		"--no-first-run",
 		"--no-default-browser-check",
 		"--disable-features=Translate,OptimizationHints",
-		startURL,
 	}
+	if opts.Stealth {
+		// ── 隐身模式参数（对齐 dsh-doubao-signin 的 buildStealthBrowserArgs）──
+		//
+		// 1. --headless=new：新版无头，不带旧版 headless 的渲染差异特征；
+		//    非无头时把窗口移到屏幕外（-2400,-2400），避免用户看到窗口闪现。
+		// 2. --disable-blink-features=AutomationControlled：抹掉
+		//    navigator.webdriver —— bdms 的 t.webdriver 检测位。
+		// 3. --window-size 与 --window-position：给出一个正常尺寸的视口。
+		// 4. --lang=zh-CN：语言与 UA 声明自洽（bdms t.consistent）。
+		headless := opts.Headless
+		if !opts.Headless && opts.ExtraArgs == nil {
+			headless = true
+		}
+		if headless {
+			args = append(args, "--headless=new")
+		} else {
+			args = append(args, "--window-position=-2400,-2400")
+		}
+		args = append(args,
+			"--disable-blink-features=AutomationControlled",
+			"--window-size=1280,800",
+			"--lang=zh-CN",
+			"--disable-backgrounding-occluded-windows",
+			"--disable-renderer-backgrounding",
+		)
+	}
+	args = append(args, opts.ExtraArgs...)
+	args = append(args, startURL)
+
 	cmd := exec.CommandContext(ctx, exe, args...)
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("cdp: 启动浏览器失败: %w", err)
 	}
 
-	b := &Browser{cmd: cmd, port: port, profile: profile, exe: exe}
+	b := &Browser{cmd: cmd, port: port, profile: profile, exe: exe, keepProfile: opts.KeepProfile}
 
 	// 等 CDP 就绪（浏览器冷启动可能要几秒）
 	if err := b.waitReady(ctx, 30*time.Second); err != nil {
@@ -209,6 +254,11 @@ func (b *Browser) Close() error {
 		_, _ = b.cmd.Process.Wait()
 	}
 	// 清理 profile（浏览器可能还持有句柄，失败不致命）
+	// 隐身签到用持久 profile（bdms 的 t.incognito 检测位）——这种必须保留，
+	// 否则每次都要重新"预热"浏览器特征，签到成功率显著下降。
+	if b.keepProfile {
+		return nil
+	}
 	for i := 0; i < 5; i++ {
 		if err := os.RemoveAll(b.profile); err == nil {
 			break

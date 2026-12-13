@@ -52,6 +52,8 @@
         <div class="pa-group pa-left">
           <button class="btn primary" id="btnRefreshAll">刷新积分</button>
           <button class="btn" id="btnCheckinAll">全部签到</button>
+          <button class="btn doubao" id="btnDoubaoCheckinAll" title="豆包真签名签到：无头隐身浏览器 + 官方 bdms.js 现场签名 + 真实点击（串行错峰，避免同秒并发触发 IP 风控）">豆包全号签到</button>
+          <button class="btn doubao" id="btnDoubaoVision" title="豆包之眼：让纯文本模型免费看图（8 种识图模式）">豆包之眼</button>
           <button class="btn" id="btnTasksAll" title="执行成长任务（会真实改变账号状态，默认不自动执行）">一键做任务</button>
         </div>
         <!-- 中间弹性空白由 flex:1 撑开 -->
@@ -281,10 +283,12 @@
         <ol>
           <li><b>本渠道仅供体验</b>，不作为日常主力渠道。</li>
           <li><b>WEB 逆向渠道一旦改版很容易触发风控导致封号</b>，请用小号，勿用主力账号。</li>
-          <li><b>仅能文本对话</b>：不支持工具调用（tool_calls）、不支持多模态（图片输入）；
-              对话会在您的豆包账号中留痕。</li>
-          <li><b>签到需在豆包桌面端手动领取</b>：网页会话直接调签到接口会被服务端风控拦截
-              （710010702），并会「吃掉当天机会」——本工具只<b>只读查询</b>签到状态，不代领。</li>
+          <li><b>支持多账号</b>：每个账号独立的浏览器环境与凭据，互不干扰；签到串行错峰执行以避开 IP 风控。</li>
+          <li><b>不支持工具调用</b>（tool_calls）；<b>图片输入需用「豆包之眼」模型</b>
+              （<code>doubao/vision-*</code>，8 种识图模式，走免费对话面模型）。</li>
+          <li><b>签到支持真签名领取</b>：点账号卡的 ✓ 会启动无头隐身浏览器，
+              由豆包官方页面 <code>bdms.js</code> 现场签名后真实点击签到按钮。
+              <b>不会裸调签到接口</b>——那会触发 710010702 并「吃掉当天机会」。</li>
         </ol>
       </div>
 
@@ -325,6 +329,50 @@
     </div>
     <div class="modal-actions">
       <button class="btn small" id="btnDoubaoCancel">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===== 豆包之眼：免费视觉理解 ===== -->
+<div class="overlay hidden" id="doubaoVisionOverlay">
+  <div class="modal modal-wide">
+    <div class="modal-title">豆包之眼 · 免费视觉理解</div>
+    <div class="modal-body settings-body">
+      <div class="hint">
+        让纯文本模型零成本看图：图片会走豆包<b>免费对话面模型</b>（0x 额度消耗）。
+        单次最多 8 张，支持图片直链与 <code>data:image</code> 内联。
+      </div>
+
+      <div class="cfg-section">
+        <div class="cfg-heading">账号</div>
+        <select id="doubaoVisionAccount" class="input grow"></select>
+        <div class="hint">用哪个豆包账号的会话去看图（图片会上传到该账号）。</div>
+      </div>
+
+      <div class="cfg-section">
+        <div class="cfg-heading">识图模式</div>
+        <select id="doubaoVisionMode" class="input grow"></select>
+        <div class="hint" id="doubaoVisionModeHint"></div>
+      </div>
+
+      <div class="cfg-section">
+        <div class="cfg-heading">图片（每行一个 URL）</div>
+        <textarea id="doubaoVisionImages" class="input grow" rows="4" spellcheck="false"
+                  placeholder="https://example.com/shot.png&#10;data:image/png;base64,..."></textarea>
+      </div>
+
+      <div class="cfg-section">
+        <div class="cfg-heading">具体问题（可选）</div>
+        <input id="doubaoVisionQuestion" class="input grow" spellcheck="false"
+               placeholder="例如：这张报错截图里的堆栈说明了什么问题？">
+      </div>
+
+      <div class="hint" id="doubaoVisionErr" style="color:var(--danger)"></div>
+      <div class="hint" id="doubaoVisionOut" style="white-space:pre-wrap;word-break:break-word"></div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn small" id="btnDoubaoVisionRun" style="cursor:pointer">开始分析</button>
+      <button class="btn small" id="btnDoubaoVisionCancel">关闭</button>
     </div>
   </div>
 </div>

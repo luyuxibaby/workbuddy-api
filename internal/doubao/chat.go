@@ -229,6 +229,198 @@ func buildChatBody(model string, p Profile, messages []any, hasConversation bool
 	return json.Marshal(req)
 }
 
+// buildChatPayload 构造豆包请求体（含视觉分支）。
+//
+// 视觉分支：消息里带 image_url 时，先把图片下载并上传到豆包，
+// 再组装成 10052 附件块（独立成一条 message，排在文本之前）。
+func (c *Client) buildChatPayload(a *auth.Auth, model string, p Profile, messages []any) ([]byte, error) {
+	// 视觉模式：从模型名解析（vision-ocr / vision-ui …）。
+	mode, baseModel, isVision := ParseVisionModel(model)
+	if isVision {
+		if bp, ok := models[baseModel]; ok {
+			p = bp
+		}
+		imgs, question, err := c.collectImages(a, messages)
+		if err != nil {
+			return nil, err
+		}
+		if len(imgs) == 0 {
+			return nil, &provider.Error{
+				Kind: provider.ErrBadParams, Status: 400,
+				Msg: fmt.Sprintf("doubao: 模型 %q 需要至少 1 张图片（messages 里带 image_url 即可）", model),
+			}
+		}
+		_, prompt := BuildVisionPrompt(mode, question, len(imgs))
+		return buildChatBodyWithImages(model, p, prompt, imgs)
+	}
+
+	// 非视觉分支：若客户端仍带了图片，提示用视觉模型（避免静默丢图）。
+	if hasImageContent(messages) {
+		return nil, &provider.Error{
+			Kind: provider.ErrBadParams, Status: 400,
+			Msg: fmt.Sprintf("doubao: 模型 %q 不支持图片输入，请改用 doubao/%s（豆包之眼）",
+				model, VisionModelName("general")),
+		}
+	}
+	return buildChatBody(model, p, messages, false, "")
+}
+
+// hasImageContent 报告消息里是否含图片。
+func hasImageContent(messages []any) bool {
+	for _, raw := range messages {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		parts, ok := m["content"].([]any)
+		if !ok {
+			continue
+		}
+		for _, item := range parts {
+			p, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			switch t, _ := p["type"].(string); t {
+			case "image_url", "input_image":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// collectImages 从消息里收集图片 URL 与用户问题文本。
+func (c *Client) collectImages(a *auth.Auth, messages []any) ([]VisionImage, string, error) {
+	var urls []string
+	var question strings.Builder
+	for _, raw := range messages {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		role, _ := m["role"].(string)
+		parts, ok := m["content"].([]any)
+		if !ok {
+			if s, ok := m["content"].(string); ok && role == "user" {
+				question.WriteString(s)
+				question.WriteString("\n")
+			}
+			continue
+		}
+		for _, item := range parts {
+			p, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			switch t, _ := p["type"].(string); t {
+			case "image_url", "input_image":
+				if u := imageURLOf(p); u != "" {
+					urls = append(urls, u)
+				}
+			case "text", "input_text":
+				if s, _ := p["text"].(string); s != "" && role != "system" {
+					question.WriteString(s)
+					question.WriteString("\n")
+				}
+			}
+		}
+	}
+	if len(urls) == 0 {
+		return nil, "", nil
+	}
+	if len(urls) > VisionMaxImages {
+		return nil, "", fmt.Errorf("单次最多分析 %d 张图片（当前 %d 张），请分批调用",
+			VisionMaxImages, len(urls))
+	}
+
+	ctx := context.Background()
+	out := make([]VisionImage, 0, len(urls))
+	for i, u := range urls {
+		data, name, err := c.ImageSourceFromURL(ctx, u)
+		if err != nil {
+			return nil, "", fmt.Errorf("获取第 %d 张图片失败: %w", i+1, err)
+		}
+		img, err := c.UploadImage(a, data, name)
+		if err != nil {
+			return nil, "", fmt.Errorf("上传第 %d 张图片失败: %w", i+1, err)
+		}
+		out = append(out, img)
+	}
+	return out, strings.TrimSpace(question.String()), nil
+}
+
+// imageURLOf 从内容块里取图片 URL。
+//
+// 兼容两种形态：
+//
+//	{"type":"image_url","image_url":{"url":"..."}}
+//	{"type":"input_image","image_url":"..."}
+func imageURLOf(p map[string]any) string {
+	if iu, ok := p["image_url"].(map[string]any); ok {
+		if s, _ := iu["url"].(string); s != "" {
+			return s
+		}
+	}
+	if s, ok := p["image_url"].(string); ok && s != "" {
+		return s
+	}
+	if s, ok := p["url"].(string); ok && s != "" {
+		return s
+	}
+	return ""
+}
+
+// buildChatBodyWithImages 构造带图片附件的豆包请求体。
+//
+// ⚠️ 附件块必须**独立成一条 message**（不能与文本块同 message）——
+// dsh 的实测结论：同 message 时服务端会回显附件但**实际忽略**它。
+func buildChatBodyWithImages(model string, p Profile, prompt string, imgs []VisionImage) ([]byte, error) {
+	base, err := buildChatBody(model, p, []any{map[string]any{
+		"role":    "user",
+		"content": prompt,
+	}}, false, "")
+	if err != nil {
+		return nil, err
+	}
+	var req chatRequest
+	if err := json.Unmarshal(base, &req); err != nil {
+		return nil, err
+	}
+
+	// 附件 message（在前）。
+	blocks := make([]contentBlock, 0, len(imgs))
+	for _, img := range imgs {
+		blocks = append(blocks, buildImageBlock(img))
+	}
+	imgMsg := doubaoMessage{
+		LocalMessageID: newUUID(),
+		ContentBlock:   blocks,
+		MessageStatus:  0,
+	}
+	// 文本 message（在后）。
+	txtMsg := doubaoMessage{
+		LocalMessageID: newUUID(),
+		ContentBlock: []contentBlock{{
+			BlockType: blockTypeText,
+			Content: map[string]any{
+				"text_block": map[string]any{
+					"text": prompt, "icon_url": "", "icon_url_dark": "", "summary": "",
+				},
+				"pc_event_block": "",
+			},
+			BlockID:      newUUID(),
+			ParentID:     "",
+			MetaInfo:     map[string]any{},
+			AppendFields: []any{},
+			ExtraInfo:    map[string]any{},
+		}},
+		MessageStatus: 0,
+	}
+	req.Messages = []doubaoMessage{imgMsg, txtMsg}
+	return json.Marshal(req)
+}
+
 // flattenMessages 把 OpenAI 消息列表压平成单个 prompt 文本。
 //
 // 豆包的 content_block 结构**一个消息只放一个 text_block**，
@@ -289,6 +481,22 @@ func extractText(v any) string {
 	return ""
 }
 
+// newJSONRequest 构造一个带豆包标准头部的 JSON POST 请求。
+func newJSONRequest(ctx context.Context, url string, payload []byte, cookie string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("content-type", "application/json")
+	req.Header.Set("user-agent", UA)
+	req.Header.Set("accept", "text/event-stream, application/json;q=0.9, */*;q=0.8")
+	req.Header.Set("accept-language", "zh-CN,zh;q=0.9")
+	req.Header.Set("origin", Origin)
+	req.Header.Set("referer", Referer)
+	req.Header.Set("cookie", cookie)
+	return req, nil
+}
+
 // ChatStream 把客户端 OpenAI 请求转成豆包格式并转发，返回上游 SSE 流。
 func (c *Client) ChatStream(a *auth.Auth, body []byte) (io.ReadCloser, int, []byte, error) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -318,7 +526,7 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte) (io.ReadCloser, int, []by
 	}
 
 	p, ok := Lookup(req.Model)
-	if !ok {
+	if !ok && !IsSmartModel(req.Model) {
 		cancel()
 		return nil, 0, nil, &provider.Error{
 			Kind: provider.ErrBadParams, Status: 400,
@@ -326,7 +534,23 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte) (io.ReadCloser, int, []by
 		}
 	}
 
-	payload, err := buildChatBody(req.Model, p, req.Messages, false, "")
+	// ── 智能路由（doubao/smart）──
+	//
+	// 虚拟模型不是上游真实模型，须先决策出底层模型再构造请求体。
+	// 决策依据含「剩余额度水位」，故放在这里（能拿到账号的额度），
+	// 而不是放进 Lookup —— 那是纯函数、不该发网络请求。
+	if IsSmartModel(req.Model) {
+		decision := c.routeSmart(a, req.Messages)
+		target, found := models[decision.Model]
+		if !found {
+			// 决策出的模型不在静态表 —— 理论上不会发生（决策只用表内模型名），
+			// 但兜底成免费对话面模型，绝不因内部问题让请求失败。
+			target = models["doubao"]
+		}
+		p = target
+	}
+
+	payload, err := c.buildChatPayload(a, req.Model, p, req.Messages)
 	if err != nil {
 		cancel()
 		return nil, 0, nil, err
@@ -377,7 +601,13 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte) (io.ReadCloser, int, []by
 		return nil, http.StatusBadGateway, raw, nil
 	}
 	// 成功分支：cancel 所有权交给 idle.Monitor（其 Close 会 cancel）。
-	return c.idleMonitor(resp.Body, cancel), resp.StatusCode, nil, nil
+	//
+	// 包一层 authReader 把凭据带进 Stream —— 流式转发中断时需要凭据
+	// 发 break_stream_msg 止损（provider.Upstream.Stream 签名里没有账号）。
+	return &authReader{
+		ReadCloser: c.idleMonitor(resp.Body, cancel),
+		auth:       a,
+	}, resp.StatusCode, nil, nil
 }
 
 // missingCore 从缺失列表里筛出核心字段（用于错误提示）。

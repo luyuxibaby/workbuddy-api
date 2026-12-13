@@ -162,6 +162,15 @@ var modelAliases = map[string]string{
 	"doubao-smart":     "doubao-auto",
 }
 
+// IsSmartModel 判断模型名是否是智能路由虚拟模型。
+//
+// 注意：**别名为 "doubao-smart" 的旧名指向 doubao-auto**（上游真实模型），
+// 而**规范名 "smart" 才是本渠道路由入口**。两者刻意不同，避免老配置
+// 里的 "doubao-smart" 突然改变语义（那会让用户的账单口径突变）。
+func IsSmartModel(model string) bool {
+	return normalizeModel(model) == SmartModelName
+}
+
 // Lookup 按客户端模型名取形态档案。
 //
 // 处理顺序：
@@ -172,6 +181,17 @@ var modelAliases = map[string]string{
 // 未知模型返回 false —— 上游对未知模型名会**静默回落到默认模型**，
 // 不校验会让用户以为在用 A、实际扣 B 的额度，故本渠道做本地校验。
 func Lookup(model string) (Profile, bool) {
+	// 视觉模型（vision-xxx / vision-xxx@base）：解析出底层模型的形态档案。
+	if _, base, ok := ParseVisionModel(model); ok {
+		p, found := models[base]
+		return p, found
+	}
+	// 智能路由入口：不是上游真实模型，但需要一个可用的形态档案
+	// （兜底成免费对话面豆包 —— 实际请求时会被 routeSmart 的决策覆盖）。
+	if IsSmartModel(model) {
+		p, found := models["doubao"]
+		return p, found
+	}
 	m := normalizeModel(model)
 	if target, ok := modelAliases[m]; ok {
 		m = target
@@ -195,6 +215,13 @@ func normalizeModel(model string) string {
 
 // KnownModel 报告模型名是否被本渠道支持（静态表 ∪ 别名表）。
 func KnownModel(model string) bool {
+	if IsSmartModel(model) {
+		return true
+	}
+	if _, base, ok := ParseVisionModel(model); ok {
+		_, found := models[base]
+		return found
+	}
 	m := normalizeModel(model)
 	if _, ok := modelAliases[m]; ok {
 		return true
@@ -214,7 +241,36 @@ func StaticModels() []provider.ModelInfo {
 	}
 	sort.Strings(names)
 
-	out := make([]provider.ModelInfo, 0, len(names))
+	out := make([]provider.ModelInfo, 0, len(names)+1+len(VisionModes))
+	// 智能路由入口排最前：用户首选它（省心 + 省额度）。
+	out = append(out, provider.ModelInfo{
+		ID:      SmartModelName,
+		Name:    "豆包智能省流",
+		ContextWindow: 256000,
+		MaxTokens:     64000,
+		// 静态表快照，非上游接口下发。
+		ContextFromAPI:    false,
+		SupportsImages:    false,
+		SupportsReasoning: true,
+		SupportsTools:     false,
+	})
+	// 视觉模型（豆包之眼）：8 种模式，走免费对话面模型（0x）。
+	//
+	// ⚠️ 这些模型**只接受图片 + 提示词**，不发纯文本对话请求 ——
+	// 客户端拿它当普通对话模型用会收到「需要至少 1 张图片」的明确报错。
+	for _, id := range sortedVisionModeIDs() {
+		m := VisionModes[id]
+		out = append(out, provider.ModelInfo{
+			ID:      VisionModelName(id),
+			Name:    "豆包之眼 · " + m.Label,
+			ContextWindow: 131072,
+			MaxTokens:     32768,
+			ContextFromAPI:    false,
+			SupportsImages:    true,
+			SupportsReasoning: false,
+			SupportsTools:     false,
+		})
+	}
 	for _, name := range names {
 		p := models[name]
 		out = append(out, provider.ModelInfo{
@@ -229,6 +285,16 @@ func StaticModels() []provider.ModelInfo {
 		})
 	}
 	return out
+}
+
+// sortedVisionModeIDs 返回排序后的视觉模式 ID 列表。
+func sortedVisionModeIDs() []string {
+	ids := make([]string, 0, len(VisionModes))
+	for id := range VisionModes {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
 }
 
 // StaticPricing 返回静态费率表。
@@ -259,6 +325,12 @@ func StaticPricing() []provider.ModelPricing {
 		"deepseek-v4-pro":        0.46,
 		"qwen3.8-max":            0,
 		"qwen3.8-flash":          0,
+		// 智能路由入口：实际倍率随决策而定，给 0 作下限展示。
+		SmartModelName: 0,
+	}
+	// 视觉模型（豆包之眼）：走免费对话面模型，0x。
+	for id := range VisionModes {
+		rates[VisionModelName(id)] = 0
 	}
 	names := make([]string, 0, len(rates))
 	for name := range rates {

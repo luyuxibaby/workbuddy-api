@@ -576,8 +576,12 @@ function renderAccounts() {
         ? "豆包签到需在豆包桌面端手动领取（网页会话直接领取会被服务端风控拦截并吃掉当天机会）"
         : `${groupName} 不支持手动签到`);
 
-    // 豆包：签到标签改为「点击查询签到状态」（只读）。
-    // 理由见 noCheckinTitle —— 本工具不代领，只把状态展示出来。
+    // 豆包：签到标签改为「查签到状态」（只读）+「签到」按钮（真签名领取）。
+    //
+    // 两个动作的分工：
+    //   - 查签到状态：裸 HTTP 只读，随时可点；
+    //   - 签到：无头隐身浏览器 + 官方 bdms.js 真签名 + 真实点击，**执行领取**。
+    //     会启动浏览器、耗时数十秒，故点了之后有明确等待提示。
     const isDoubao = a.group === "doubao";
     const checkinTag = a.last_checkin_at
       ? `<span class="tag ${a.last_checkin_ok ? "ok" : "bad"}">${a.last_checkin_ok ? "签到成功" : "签到失败"}</span>`
@@ -597,9 +601,16 @@ function renderAccounts() {
       ? `<span class="tag warn" title="${esc(a.reason || "冷却中")}">冷却至 ${esc(a.until || "-")}</span>`
       : "";
     const coolingClass = a.cooling ? " cooling" : "";
-    const checkinBtn = noCheckin
-      ? `<span class="icon-op off" title="${esc(noCheckinTitle)}" onclick="return false">✓</span>`
-      : `<span class="icon-op" title="签到" onclick="checkin('${a.uid}')">✓</span>`;
+    // 签到按钮：
+    //   - 豆包：走**真签名签到**（无头隐身浏览器 + 官方 bdms.js 现场签名 + 真实点击），
+    //     这是唯一能安全领取的路径（裸调领取端点会触发 710010702 并吃掉当天机会）。
+    //   - 其他渠道：常规签到。
+    //   - 无显式签到的渠道：灰掉并给出原因。
+    const checkinBtn = isDoubao
+      ? `<span class="icon-op" title="真签名签到（启动无头浏览器，耗时约 30 秒）" onclick="doubaoCheckin('${a.uid}')">✓</span>`
+      : (noCheckin
+        ? `<span class="icon-op off" title="${esc(noCheckinTitle)}" onclick="return false">✓</span>`
+        : `<span class="icon-op" title="签到" onclick="checkin('${a.uid}')">✓</span>`);
 
     // 匿名渠道（无积分/无签到）：只保留「不可操作」的静态指示，
     // 不给刷新积分/停用/删除入口——后端也会硬拒，避免用户白点一次。
@@ -1035,6 +1046,100 @@ async function doubaoCheckinStatus(uid) {
     const r = await api("/api/account/doubao_checkin_status", { uid });
     toast(r.message || "豆包签到状态查询完成");
   } catch (e) { toast(e.message); }
+}
+
+// 豆包真签名签到：无头隐身浏览器 + 官方 bdms.js 现场签名 + 真实点击。
+//
+// ⚠️ 这是**写操作**（执行领取），且会启动浏览器、耗时数十秒 ——
+// 故必须让用户明确知道在等什么，不能像普通签到那样秒回。
+async function doubaoCheckin(uid) {
+  toast("正在启动无头浏览器执行真签名签到，约需 30 秒…", 6000);
+  try {
+    const r = await api("/api/account/doubao_checkin", { uid });
+    toast(r.message || "豆包签到完成");
+    loadState();
+  } catch (e) { toast(e.message); }
+}
+
+// 豆包全号批量签到：串行错峰 18 秒，避免同秒并发触发服务端 IP 风控。
+async function doubaoCheckinAll() {
+  const n = (state.accounts || []).filter(a => a.group === "doubao").length;
+  if (!n) { toast("没有已接入的豆包账号"); return; }
+  confirmDialog(`将对 ${n} 个豆包账号依次执行真签名签到（串行错峰，约需 ${n * 20} 秒）。继续？`, async () => {
+    toast(`正在依次签到 ${n} 个豆包账号，请勿关闭面板…`, 8000);
+    try {
+      const r = await api("/api/account/doubao_checkin_all", {});
+      toast(`批量签到完成：成功 ${r.ok}/${r.total}`, 8000);
+      loadState();
+    } catch (e) { toast(e.message); }
+  });
+}
+
+// ===========================================================================
+// 豆包之眼（免费视觉理解）
+// ===========================================================================
+
+// 8 种识图模式（与后端 internal/doubao/vision.go 的 VisionModes 一一对应）。
+const DOUBAO_VISION_MODES = [
+  ["general", "通用识图", "客观描述画面核心内容、主体细节、文字信息与场景要素"],
+  ["ocr", "高精度文字与表格提取", "逐字逐行提取所有可见文字/数字/代码/表格，保持原始排版，表格用 Markdown 输出"],
+  ["ui", "UI / 视觉审查", "以资深前端视角审查界面：结构、文案、视觉层级，并排查错位/溢出/对比度/间距问题"],
+  ["debug", "报错截图 / 日志诊断", "提取报错信息后按「错误摘要 → 可能根因（按概率排序）→ 排查与修复步骤」诊断"],
+  ["diff", "多图差异对比", "逐项对比多张图片的差异（相同点 / 关键差异清单 / 综合结论）"],
+  ["reverse_prompt", "反推生图提示词", "分析画面并直接输出一段可用于 Seedream 复刻二创的中文提示词"],
+  ["translate", "图片文字精准翻译", "识别全部文字后按原排版翻译（中文图译英文，反之亦然），保留按钮/术语/代码格式"],
+  ["extract_json", "结构化提取 JSON", "把表格/单据/指标卡片提取为严格合法的 JSON，无法辨认的值填 null"],
+];
+
+// openDoubaoVision 打开豆包之眼浮层。
+function openDoubaoVision() {
+  const accounts = (state.accounts || []).filter(a => a.group === "doubao");
+  if (!accounts.length) { toast("没有已接入的豆包账号，请先添加"); return; }
+
+  const accSel = $("doubaoVisionAccount");
+  accSel.innerHTML = accounts.map(a =>
+    `<option value="${esc(a.uid)}">${esc(a.nickname || shortUid(a.uid))}</option>`).join("");
+
+  const modeSel = $("doubaoVisionMode");
+  modeSel.innerHTML = DOUBAO_VISION_MODES.map(([id, label]) =>
+    `<option value="${id}">${esc(label)}</option>`).join("");
+  updateDoubaoVisionModeHint();
+  modeSel.onchange = updateDoubaoVisionModeHint;
+
+  $("doubaoVisionImages").value = "";
+  $("doubaoVisionQuestion").value = "";
+  $("doubaoVisionErr").textContent = "";
+  $("doubaoVisionOut").textContent = "";
+  $("doubaoVisionOverlay").classList.remove("hidden");
+}
+
+// updateDoubaoVisionModeHint 更新模式说明。
+function updateDoubaoVisionModeHint() {
+  const id = $("doubaoVisionMode").value;
+  const m = DOUBAO_VISION_MODES.find(x => x[0] === id);
+  $("doubaoVisionModeHint").textContent = m ? m[2] : "";
+}
+
+// runDoubaoVision 执行一次视觉分析。
+async function runDoubaoVision() {
+  const uid = $("doubaoVisionAccount").value;
+  const mode = $("doubaoVisionMode").value;
+  const question = ($("doubaoVisionQuestion").value || "").trim();
+  const images = ($("doubaoVisionImages").value || "")
+    .split("\n").map(s => s.trim()).filter(Boolean);
+  if (!images.length) {
+    $("doubaoVisionErr").textContent = "请至少提供 1 张图片（每行一个 URL）";
+    return;
+  }
+  $("doubaoVisionErr").textContent = "";
+  $("doubaoVisionOut").textContent = "分析中…";
+  try {
+    const r = await api("/api/account/doubao_vision", { uid, mode, images, question });
+    $("doubaoVisionOut").textContent = r.text || "（未返回内容）";
+  } catch (e) {
+    $("doubaoVisionOut").textContent = "";
+    $("doubaoVisionErr").textContent = e.message || "分析失败";
+  }
 }
 
 async function refreshOne(uid) {
@@ -1995,6 +2100,11 @@ function bind() {
   $("btnDoubaoSubmit").onclick = submitDoubaoCookie;
   $("btnDoubaoCancel").onclick = cancelDoubaoLogin;
   $("btnDoubaoToggleManual").onclick = () => $("doubaoManual").classList.toggle("hidden");
+  // 豆包全号真签名签到 + 豆包之眼
+  $("btnDoubaoCheckinAll").onclick = doubaoCheckinAll;
+  $("btnDoubaoVision").onclick = openDoubaoVision;
+  $("btnDoubaoVisionRun").onclick = runDoubaoVision;
+  $("btnDoubaoVisionCancel").onclick = () => $("doubaoVisionOverlay").classList.add("hidden");
   $("btnGLMSubmit").onclick = submitGLMToken;
   $("btnGLMCancel").onclick = cancelGLMLogin;
   $("btnGLMToggleManual").onclick = () => $("glmManual").classList.toggle("hidden");
