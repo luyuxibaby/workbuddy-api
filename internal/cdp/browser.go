@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 )
@@ -76,19 +77,38 @@ type Options struct {
 }
 
 // browserCandidates 按平台给出候选浏览器路径（优先 Edge，Windows 自带）。
+//
+// ⚠️ Windows 的探测必须覆盖**新版 Edge 安装布局**：
+// 新版 Edge 装在 `Microsoft\EdgeCore\<版本>\msedge.exe`（版本号目录），
+// 而**不是**传统的 `Microsoft\Edge\Application\msedge.exe`。
+// 只探测传统路径时，新版 Edge 机器上会「明明装了却找不到浏览器」——
+// 实测 2026-12-13 踩到：Edge 157 装在 EdgeCore 下，探测全部落空。
+//
+// 故这里除固定路径外，还扫一遍 `EdgeCore\*` 与 `Chrome\*` 的版本目录。
 func browserCandidates() []string {
 	switch runtime.GOOS {
 	case "windows":
 		local := os.Getenv("LOCALAPPDATA")
 		pf := os.Getenv("ProgramFiles")
 		pf86 := os.Getenv("ProgramFiles(x86)")
-		return []string{
+		out := []string{
 			filepath.Join(pf86, `Microsoft\Edge\Application\msedge.exe`),
 			filepath.Join(pf, `Microsoft\Edge\Application\msedge.exe`),
 			filepath.Join(pf, `Google\Chrome\Application\chrome.exe`),
 			filepath.Join(pf86, `Google\Chrome\Application\chrome.exe`),
 			filepath.Join(local, `Google\Chrome\Application\chrome.exe`),
+			filepath.Join(local, `Microsoft\Edge\Application\msedge.exe`),
+			filepath.Join(local, `Chromium\Application\chrome.exe`),
 		}
+		// 新版布局：Microsoft\EdgeCore\<版本>\msedge.exe
+		for _, root := range []string{pf86, pf} {
+			if root == "" {
+				continue
+			}
+			out = append(out, versionedBrowserCandidates(
+				filepath.Join(root, `Microsoft\EdgeCore`), "msedge.exe")...)
+		}
+		return out
 	case "darwin":
 		return []string{
 			"/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
@@ -102,6 +122,30 @@ func browserCandidates() []string {
 			"/usr/bin/chromium-browser",
 		}
 	}
+}
+
+// versionedBrowserCandidates 扫描「版本目录」布局下的浏览器可执行文件。
+//
+// dir 下形如 `<版本号>\msedge.exe`；按目录名倒序取（版本号大的优先）。
+func versionedBrowserCandidates(dir, exeName string) []string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		names = append(names, e.Name())
+	}
+	// 目录名形如 "157.0.4341.42"，倒序即新版本优先。
+	sort.Sort(sort.Reverse(sort.StringSlice(names)))
+	out := make([]string, 0, len(names))
+	for _, n := range names {
+		out = append(out, filepath.Join(dir, n, exeName))
+	}
+	return out
 }
 
 // FindBrowser 返回可用的浏览器路径。

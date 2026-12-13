@@ -307,6 +307,34 @@ func (p *Page) BrowserVersion() (string, error) {
 	return e.UserAgent, nil
 }
 
+// Screenshot 截取当前页面（PNG）。
+//
+// format 为 "" 时按视口大小截，另有 "full" 表示整页。
+func (p *Page) Screenshot(format string) ([]byte, error) {
+	params := map[string]any{}
+	switch format {
+	case "full":
+		params["captureBeyondViewport"] = true
+		params["format"] = "png"
+	default:
+		params["format"] = "png"
+	}
+	raw, err := p.ws.Call("Page.captureScreenshot", params, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	var e struct {
+		Data string `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &e); err != nil {
+		return nil, err
+	}
+	if e.Data == "" {
+		return nil, fmt.Errorf("cdp: 截图返回空数据")
+	}
+	return base64.StdEncoding.DecodeString(e.Data)
+}
+
 // Close 关闭页面会话。
 func (p *Page) Close() error { return p.ws.Close() }
 
