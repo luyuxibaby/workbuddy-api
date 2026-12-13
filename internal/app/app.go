@@ -21,8 +21,10 @@ import (
 
 	"workbuddy-api/internal/auth"
 	"workbuddy-api/internal/config"
+	"workbuddy-api/internal/doubao"
 	"workbuddy-api/internal/ledger"
 	"workbuddy-api/internal/login"
+	"workbuddy-api/internal/login_doubao"
 	"workbuddy-api/internal/login_glm"
 	loginqoder "workbuddy-api/internal/login_qoder"
 	loginqodercn "workbuddy-api/internal/login_qodercn"
@@ -116,6 +118,10 @@ type App struct {
 	// 它不轮询 state 文件，而是经 CDP 从浏览器 Cookie 捕获凭据）。
 	muGLMLogin sync.Mutex
 	glmLogin   *loginglm.AutoSession
+
+	// 豆包自动登录会话（同 GLM：经 CDP 从浏览器 Cookie 捕获会话 Cookie）。
+	muDoubaoLogin sync.Mutex
+	doubaoLogin   *logindoubao.AutoSession
 
 	// auth 管理面板会话（cookie）；详见 session.go
 	auth *authState
@@ -273,7 +279,7 @@ func (a *App) runtime(kind provider.Kind) *Runtime {
 
 func (a *App) firstRuntime() *Runtime {
 	// 顺序即展示优先级（面板「签到时间/下次签到」取首个有调度器的渠道）。
-	for _, k := range []provider.Kind{provider.WorkBuddy, provider.WorkBuddyAI, provider.TraeWork, provider.Qoder, provider.QoderCN, provider.QoderCOM, provider.QwenWork, provider.GLM, provider.MonkeyCode, provider.Raccoon, provider.Loomy} {
+	for _, k := range []provider.Kind{provider.WorkBuddy, provider.WorkBuddyAI, provider.TraeWork, provider.Qoder, provider.QoderCN, provider.QoderCOM, provider.QwenWork, provider.GLM, provider.Doubao, provider.MonkeyCode, provider.Raccoon, provider.Loomy} {
 		if rt := a.runtime(k); rt != nil {
 			return rt
 		}
@@ -309,6 +315,7 @@ var channelOrder = map[provider.Kind]int{
 	provider.WorkBuddy: 1, provider.WorkBuddyAI: 2,
 	provider.QoderCN: 3, provider.QoderCOM: 4, provider.TraeWork: 5, provider.QwenWork: 6,
 	provider.GLM: 7,
+	provider.Doubao: 8,
 }
 
 // feeChannelOrder 「模型列表和费率」面板的渠道分组顺序。
@@ -316,6 +323,7 @@ var channelOrder = map[provider.Kind]int{
 var feeChannelOrder = []provider.Kind{
 	provider.WorkBuddy, provider.WorkBuddyAI, provider.QoderCN,
 	provider.QoderCOM, provider.TraeWork, provider.TraeCode, provider.QwenWork, provider.GLM,
+	provider.Doubao,
 	provider.MonkeyCode,
 	provider.Raccoon,
 	provider.Loomy,
@@ -343,8 +351,11 @@ func sortChannelsByOrder[T any](items []T, kindOf func(T) provider.Kind) {
 // MonkeyCode 一期也不提供手动签到：上游未提供额度或签到端点。
 // 小浣熊一期也不提供手动签到：上游未提供额度或签到端点。
 // Loomy 一期也不提供手动签到：上游未提供额度或签到端点。
+// 豆包也不提供手动签到按钮：签到领取端点有服务端防猛点保护（710010702），
+// 网页会话直接领取会「吃掉当天机会」，故本渠道只做**只读状态查询**
+// （见 internal/doubao/quota.go 的 CheckinStatusReport）。
 func noExplicitCheckin(k provider.Kind) bool {
-	return k == provider.WorkBuddyAI || k == provider.QwenWork || k == provider.MonkeyCode || k == provider.Raccoon || k == provider.Loomy
+	return k == provider.WorkBuddyAI || k == provider.QwenWork || k == provider.MonkeyCode || k == provider.Raccoon || k == provider.Loomy || k == provider.Doubao
 }
 
 func (a *App) findRuntimeAuth(uid string) (*Runtime, *auth.Auth) {
@@ -508,6 +519,10 @@ func (a *App) StartLoginFor(kind string) (string, error) {
 		// 智谱清言无编程式登录：凭据只能由用户从浏览器 Cookie 里取出后粘贴。
 		// 故这里不发起轮询流程，只返回登录页地址；用户粘贴后走 SubmitGLMToken。
 		return loginglm.LoginURL, nil
+	case provider.Doubao:
+		// 豆包同样无编程式登录：凭据是浏览器会话 Cookie。
+		// 返回登录页地址；用户可走自动（CDP 扫码）或手工粘贴 Cookie 两条路径。
+		return logindoubao.LoginURL, nil
 	default:
 		return "", fmt.Errorf("unknown login provider %s", kind)
 	}
@@ -1058,6 +1073,108 @@ func (a *App) CancelGLMAutoLogin() error {
 	return nil
 }
 
+// SubmitDoubaoCookie 提交用户粘贴的豆包会话 Cookie：验证 → 落盘 → 重载账号池。
+//
+// 这是豆包的**手工兜底**入口（自动路径见 StartDoubaoAutoLogin）。
+// 返回保存后的 uid 供面板定位新账号。
+func (a *App) SubmitDoubaoCookie(cookie string) (string, error) {
+	r, err := logindoubao.ValidateAndSave(a.cfg.AuthDir, cookie)
+	if err != nil {
+		return "", err
+	}
+	log.Printf("豆包账号已添加（手工）uid=%s", r.UID)
+	a.reloadAccounts()
+	a.afterAccountAdded(provider.Doubao)
+	return r.UID, nil
+}
+
+// StartDoubaoAutoLogin 发起豆包自动登录：拉起独立 profile 的浏览器，
+// 用户在真实浏览器里扫码登录，后台经 CDP 自动捕获会话 Cookie。
+//
+// 返回后立即进入 pending；前端轮询 GetDoubaoAutoLoginStatus 获知结果。
+func (a *App) StartDoubaoAutoLogin() error {
+	a.muDoubaoLogin.Lock()
+	defer a.muDoubaoLogin.Unlock()
+	if a.doubaoLogin != nil {
+		if st, _ := a.doubaoLogin.Status(); st == "pending" {
+			return errors.New("已有豆包登录流程进行中，请先在浏览器完成登录或取消")
+		}
+	}
+	sess, err := logindoubao.AutoLogin(a.cfg.AuthDir, func(r logindoubao.Result) {
+		a.reloadAccounts()
+		a.afterAccountAdded(provider.Doubao)
+		log.Printf("豆包自动登录完成，账号池已重载 uid=%s", r.UID)
+	})
+	if err != nil {
+		return err
+	}
+	a.doubaoLogin = sess
+	return nil
+}
+
+// GetDoubaoAutoLoginStatus 查询自动登录状态。
+// 返回 status（idle/pending/success/failed/cancelled）、错误信息与成功时的 uid。
+func (a *App) GetDoubaoAutoLoginStatus() map[string]any {
+	a.muDoubaoLogin.Lock()
+	sess := a.doubaoLogin
+	a.muDoubaoLogin.Unlock()
+	if sess == nil {
+		return map[string]any{"status": "idle"}
+	}
+	status, err := sess.Status()
+	out := map[string]any{"status": status}
+	if err != nil {
+		out["error"] = err.Error()
+	}
+	if r, ok := sess.Result(); ok {
+		out["uid"] = r.UID
+		out["nickname"] = r.Nickname
+	}
+	return out
+}
+
+// CancelDoubaoAutoLogin 取消自动登录并关闭浏览器。
+func (a *App) CancelDoubaoAutoLogin() error {
+	a.muDoubaoLogin.Lock()
+	sess := a.doubaoLogin
+	a.muDoubaoLogin.Unlock()
+	if sess == nil {
+		return errors.New("没有进行中的豆包登录")
+	}
+	sess.Cancel()
+	return nil
+}
+
+// DoubaoCheckinStatus 豆包签到状态（**只读**查询，不领取）。
+//
+// 豆包的签到领取端点有服务端防猛点保护（710010702）：纯网页会话直接领取会
+// 「吃掉当天机会」——之后连豆包桌面端也签不了。故本工具只把「今天签没签 /
+// 连续几天 / 值多少」展示给用户，领取动作由用户在豆包桌面端手动完成。
+func (a *App) DoubaoCheckinStatus(uid string) (map[string]any, error) {
+	rt, au := a.findRuntimeAuth(uid)
+	if rt == nil || au == nil || rt.Kind != provider.Doubao {
+		return nil, fmt.Errorf("unknown doubao account %s", uid)
+	}
+	up, ok := rt.Upstream.(*doubao.Client)
+	if !ok {
+		return nil, fmt.Errorf("doubao upstream unavailable")
+	}
+	st, err := up.CheckinStatusReport(au)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"found":     st.Found,
+		"checked":   st.Checked,
+		"claimable": st.Claimable,
+		"status":    st.Status,
+		"days":      st.Days,
+		"reward":    st.Reward,
+		"last_date": st.LastDate,
+		"message":   st.Message,
+	}, nil
+}
+
 // completeQwenWorkLogin 登录成功：写 auth 文件、重载账号池。
 // 千问办公无签到活动（每日积分服务端被动发放），不做首次签到。
 func (a *App) completeQwenWorkLogin(r loginqwenwork.Result) {
@@ -1199,6 +1316,14 @@ func (a *App) reloadAccounts() {
 		auths, err := auth.LoadGLMDir(a.cfg.AuthDir)
 		if err != nil {
 			log.Printf("reload glm accounts: %v", err)
+		} else {
+			rt.Pool.SyncToDir(auths)
+		}
+	}
+	if rt := a.runtime(provider.Doubao); rt != nil && rt.Pool != nil {
+		auths, err := auth.LoadDoubaoDir(a.cfg.AuthDir)
+		if err != nil {
+			log.Printf("reload doubao accounts: %v", err)
 		} else {
 			rt.Pool.SyncToDir(auths)
 		}
@@ -2311,6 +2436,38 @@ func (a *App) HandleAPI(mux *http.ServeMux) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uid": uid})
 	})
+	mux.HandleFunc("POST /api/login/doubao_auto", func(w http.ResponseWriter, r *http.Request) {
+		if err := a.StartDoubaoAutoLogin(); err != nil {
+			apiError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("GET /api/login/doubao_auto_status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, a.GetDoubaoAutoLoginStatus())
+	})
+	mux.HandleFunc("POST /api/login/doubao_auto_cancel", func(w http.ResponseWriter, r *http.Request) {
+		if err := a.CancelDoubaoAutoLogin(); err != nil {
+			apiError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("POST /api/login/doubao_cookie", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Cookie string `json:"cookie"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			apiError(w, http.StatusBadRequest, "请求体解析失败")
+			return
+		}
+		uid, err := a.SubmitDoubaoCookie(req.Cookie)
+		if err != nil {
+			apiError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uid": uid})
+	})
 	mux.HandleFunc("POST /api/account/checkin", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			UID string `json:"uid"`
@@ -2383,6 +2540,21 @@ func (a *App) HandleAPI(mux *http.ServeMux) {
 			"usable_remain":   usable,
 			"unusable_remain": unusable,
 		})
+	})
+	mux.HandleFunc("POST /api/account/doubao_checkin_status", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			UID string `json:"uid"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			apiError(w, http.StatusBadRequest, "请求体解析失败")
+			return
+		}
+		res, err := a.DoubaoCheckinStatus(req.UID)
+		if err != nil {
+			apiError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 	})
 	mux.HandleFunc("POST /api/config/checkin_times", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {

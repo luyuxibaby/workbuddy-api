@@ -905,9 +905,22 @@ rotateLoop:
 						rt.Pool.Cooldown(acct.UID, pool.CoolHard, h.cfg.HardCooldown, "stream business error: "+serr.Error())
 						log.Printf("stream error cooled platform=%s uid=%s kind=%s cooldown=%s",
 							rt.Kind, acct.UID, kind, h.cfg.HardCooldown)
-					case provider.ErrSessionDead:
-						rt.Pool.Disable(acct.UID, "stream business error: session dead")
-						log.Printf("stream error disabled platform=%s uid=%s", rt.Kind, acct.UID)
+				case provider.ErrSessionDead:
+					rt.Pool.Disable(acct.UID, "stream business error: session dead")
+					log.Printf("stream error disabled platform=%s uid=%s", rt.Kind, acct.UID)
+				case provider.ErrWafBlock:
+					// 风控/拦截类流内错误（如豆包 710022004、签到 710010702）：
+					// 账号级问题，换号重试有意义 → 软冷却。
+					// 此前无此分支，此类错误会落到 default「不罚账号」，
+					// 于是坏号被反复挑中，每次都白跑一次。
+					if singleAcct {
+						log.Printf("stream error passthrough platform=%s uid=%s kind=%s（单号渠道不罚账号）",
+							rt.Kind, acct.UID, kind)
+						break
+					}
+					rt.Pool.Cooldown(acct.UID, pool.CoolSoft, h.cfg.SoftCooldown, "stream business error: "+serr.Error())
+					log.Printf("stream error cooled platform=%s uid=%s kind=%s cooldown=%s",
+						rt.Kind, acct.UID, kind, h.cfg.SoftCooldown)
 					default:
 						// 其余流内错误（如请求级拒绝）不罚账号，只记日志。
 						log.Printf("stream error ignored platform=%s uid=%s kind=%s",
@@ -1039,7 +1052,7 @@ func (h *Handler) runtimeForModel(model string) (*Runtime, string, error) {
 	bare, _ := provider.StripRateSuffix(raw)
 	parts := strings.SplitN(bare, "/", 2)
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return nil, "", fmt.Errorf("model must use explicit prefix: workbuddy/<model> / workbuddyai/<model> / traework/<model> / qoder/<model> / qodercn/<model> / qodercom/<model> / qwenwork/<model> / glm/<model>")
+		return nil, "", fmt.Errorf("model must use explicit prefix: workbuddy/<model> / workbuddyai/<model> / traework/<model> / qoder/<model> / qodercn/<model> / qodercom/<model> / qwenwork/<model> / glm/<model> / doubao/<model>")
 	}
 	kind := provider.Kind(parts[0])
 	rt := h.cfg.Runtimes[kind]

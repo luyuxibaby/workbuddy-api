@@ -100,6 +100,9 @@ body {
 /* 智谱清言：清言品牌蓝 */
 .btn.primary.alt.glm { background: #1d4ed8; border-color: #1d4ed8; }
 .btn.primary.alt.glm:hover { background: #1e40af; }
+/* 豆包：豆包品牌色（青蓝偏绿） */
+.btn.primary.alt.doubao { background: #0d9488; border-color: #0d9488; }
+.btn.primary.alt.doubao:hover { background: #0f766e; }
 /* 智谱清言登录弹层步骤列表 */
 .glm-steps { margin: 4px 0 8px; padding-left: 20px; font-size: 13px; line-height: 1.9; }
 .glm-steps code { background: #f0f2f5; padding: 1px 5px; border-radius: 4px; font-size: 12px; }
@@ -228,6 +231,9 @@ body {
 .tag.bad { background: #fee2e2; color: var(--danger); }
 .tag.ok { background: #dcfce7; color: var(--ok); }
 .tag.neutral { background: #f0f2f5; color: var(--muted); }
+/* 可点击的标签（豆包「查签到状态」）：加下划线提示可交互。 */
+.tag.link { background: #e0f2fe; color: #0369a1; cursor: pointer; text-decoration: underline; }
+.tag.link:hover { background: #bae6fd; }
 
 /* 图标操作按钮 */
 .icon-op {
@@ -531,6 +537,8 @@ code.about-repo:active { transform: translateY(1px); }
 .fees .ch-header.qwenwork td { color: #0e7490; }
 .badge.glm { background: #1d4ed8; }
 .fees .ch-header.glm td { color: #1d4ed8; }
+.badge.doubao { background: #0d9488; }
+.fees .ch-header.doubao td { color: #0d9488; }
 
 /* monkeycode MonkeyCode 平台托管模型渠道色（琥珀棕，与紫/蓝/青系区分） */
 .btn.primary.alt.monkeycode { background: #b45309; border-color: #b45309; }

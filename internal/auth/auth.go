@@ -534,6 +534,31 @@ func LoadGLMDir(dir string) ([]*Auth, error) {
 	return out, nil
 }
 
+// LoadDoubaoDir 扫描豆包凭证（doubao-*.json）。
+//
+// 豆包凭证的特殊之处：
+//   - 唯一有效凭据是**浏览器会话 Cookie 串**，存放在 auth.accessToken 字段
+//     （复用通用凭据位；豆包没有独立的 token 概念）。
+//   - **无 refresh 端点**，故 RefreshToken 是空实现；凭据失效只表现为上游
+//     710012001，此时需要用户重新登录。
+//   - expiresAt 落一个远期哨兵值：若留 0，NeedsRefresh 恒为真 → 调度器会
+//     反复尝试「刷新」（而刷新是空操作，纯属浪费）。
+//
+// 与 LoadGLMDir 的同款处理（见 R26/R27/R28：允许 accessToken 为空的先例，
+// 这里豆包则相反——accessToken 承载的是 Cookie，必然非空）。
+func LoadDoubaoDir(dir string) ([]*Auth, error) {
+	auths, err := loadPrefixed(dir, "doubao")
+	if err != nil {
+		return nil, err
+	}
+	for _, a := range auths {
+		if a.Domain == "" {
+			a.Domain = "doubao.com"
+		}
+	}
+	return auths, nil
+}
+
 // parseAllowMissingAccessToken 与 Parse 相同，但允许 accessToken 为空
 // （仅 glm 渠道使用：其凭据本质是 refresh_token）。
 func parseAllowMissingAccessToken(raw []byte) (*Auth, error) {

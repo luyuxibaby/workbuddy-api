@@ -37,6 +37,7 @@ import (
 	"workbuddy-api/internal/app"
 	"workbuddy-api/internal/auth"
 	"workbuddy-api/internal/config"
+	"workbuddy-api/internal/doubao"
 	"workbuddy-api/internal/gateway"
 	"workbuddy-api/internal/glm"
 	"workbuddy-api/internal/ledger"
@@ -232,6 +233,11 @@ func main() {
 	if err != nil {
 		fatal("读取智谱清言账号目录失败：%v", err)
 	}
+	// 豆包：凭据是浏览器会话 Cookie（doubao-*.json），无 token / 无 refresh 端点。
+	doubaoAuths, err := auth.LoadDoubaoDir(cfg.AuthDir)
+	if err != nil {
+		fatal("读取豆包账号目录失败：%v", err)
+	}
 	// MonkeyCode：同为「导入型」渠道，凭据由面板「从本机客户端导入」写入 auths/。
 	mcAuths, err := auth.LoadMonkeyCodeDir(cfg.AuthDir)
 	if err != nil {
@@ -247,8 +253,8 @@ func main() {
 	if err != nil {
 		fatal("读取 Loomy 账号目录失败：%v", err)
 	}
-	log.Printf("loaded accounts: workbuddy=%d %s, traework=%d, qoder=%d, qodercn=%d, qodercom=%d, workbuddyai=%d, qwenwork=%d, glm=%d, monkeycode=%d, raccoon=%d, loomy=%d from %s",
-		len(wbAuths), cfg.Region, len(trAuths), len(qdAuths), len(qcnAuths), len(qcmAuths), len(wbaAuths), len(qwAuths), len(glmAuths), len(mcAuths), len(rcAuths), len(lmAuths), cfg.AuthDir)
+	log.Printf("loaded accounts: workbuddy=%d %s, traework=%d, qoder=%d, qodercn=%d, qodercom=%d, workbuddyai=%d, qwenwork=%d, glm=%d, doubao=%d, monkeycode=%d, raccoon=%d, loomy=%d from %s",
+		len(wbAuths), cfg.Region, len(trAuths), len(qdAuths), len(qcnAuths), len(qcmAuths), len(wbaAuths), len(qwAuths), len(glmAuths), len(doubaoAuths), len(mcAuths), len(rcAuths), len(lmAuths), cfg.AuthDir)
 
 	wbPool := pool.New(filepath.Join(stateDir, "state-workbuddy.json"))
 	for _, a := range wbAuths {
@@ -292,6 +298,13 @@ func main() {
 	for _, a := range mcAuths {
 		mcPool.Add(a)
 	}
+	// 豆包：多账号池（每个账号 = 一份浏览器会话 Cookie）。
+	// 凭据失效（上游 710012001）**不可刷新**，只能重新登录补号，
+	// 故与 GLM 同样按正常多账号渠道处理：错误分类惩罚 + 池内轮换。
+	doubaoPool := pool.New(filepath.Join(stateDir, "state-doubao.json"))
+	for _, a := range doubaoAuths {
+		doubaoPool.Add(a)
+	}
 	rcPool := pool.New(filepath.Join(stateDir, "state-raccoon.json"))
 	for _, a := range rcAuths {
 		rcPool.Add(a)
@@ -305,7 +318,7 @@ func main() {
 	// normalize 已校验过合法性，这里 ParseStrategy 不会失败。
 	if st, ok := pool.ParseStrategy(cfg.Strategy); ok {
 		for _, p := range []*pool.Pool{wbPool, trPool, qdPool, wbaPool, qwPool, qcnPool,
-			qcmPool, glmPool, mcPool, rcPool, lmPool} {
+			qcmPool, glmPool, doubaoPool, mcPool, rcPool, lmPool} {
 			p.SetStrategy(st)
 		}
 		log.Printf("账号挑选策略：%s", st.Label())
@@ -339,6 +352,10 @@ func main() {
 	// 长回答会在超时点被掐断且无终止帧（实测 2026-09-27 触发 5 次）。
 	// 两者共用同一 Transport，故代理只需套 HTTP 即可（见下方 applyProxies）。
 	glmUp.HTTP.Timeout = time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second
+	// 豆包：同样是网页私有接口 + Cookie 凭据。
+	// ⚠️ 同 glm：**不要**给 StreamHTTP 设 Timeout（R35：流式无终止帧被掐断）。
+	doubaoUp := doubao.New()
+	doubaoUp.HTTP.Timeout = time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second
 
 	// 单渠道上游代理：config.proxies 按 kind 套到各渠道 HTTP client 上（未配置 = 直连）。
 	// traework / glm 的 StreamHTTP 与主 client 共用出厂 Transport，先切独立再套代理，
@@ -346,6 +363,7 @@ func main() {
 	// （且 SetTransportProxy 会新建 Transport，只套一个会导致另一个漏掉代理）。
 	trUp.StreamHTTP.Transport = trUp.HTTP.Transport
 	glmUp.StreamHTTP.Transport = glmUp.HTTP.Transport
+	doubaoUp.StreamHTTP.Transport = doubaoUp.HTTP.Transport
 	applyProxies(cfg, map[string][]*http.Client{
 		provider.WorkBuddy.String():   {wbUp.HTTP, wbUp.BillingHTTP, wbUp.StreamHTTP},
 		provider.WorkBuddyAI.String(): {wbaUp.HTTP, wbaUp.StreamHTTP},
@@ -360,6 +378,9 @@ func main() {
 		// glm 两个 client 都要传（SetTransportProxy 会**新建** Transport，
 		// 只套 HTTP 会让 StreamHTTP 仍走直连（代理对流式不生效）。
 		provider.GLM.String(): {glmUp.HTTP, glmUp.StreamHTTP},
+		// 豆包同理：两个 client 都要传（SetTransportProxy 会新建 Transport，
+		// 只套 HTTP 会让 StreamHTTP 仍走直连，代理对流式不生效）。
+		provider.Doubao.String(): {doubaoUp.HTTP, doubaoUp.StreamHTTP},
 	})
 	checkinMinutes, err := config.ParseClockTimes(cfg.Schedule.CheckinTimes)
 	if err != nil {
@@ -450,6 +471,12 @@ func main() {
 	glmSch := scheduler.New(scheduler.Config{Pool: glmPool, Upstream: glmUp, Name: "glm",
 		CheckinMinutes: checkinMinutes, KeepaliveHours: cfg.Schedule.KeepaliveHours,
 		ExpiringThreshold: expiringThreshold, Ledger: lg})
+	// 豆包：**不做自动签到领取**（上游 710010702 防猛点，网页会话领取会吃掉当天机会），
+	// 也不做保活对话（保活 = 消耗额度）。凭据是浏览器会话 Cookie，无 refresh 端点
+	// （失效只能重新登录），故定时任务全部关闭（显式空切片），
+	// 额度靠 StartCreditAutoRefresh 定期拉取。
+	doubaoSch := scheduler.New(scheduler.Config{Pool: doubaoPool, Upstream: doubaoUp, Name: "doubao",
+		CheckinMinutes: []int{}, KeepaliveHours: []int{}, ExpiringThreshold: expiringThreshold, Ledger: lg})
 
 	runtimes := map[provider.Kind]*server.Runtime{
 		provider.WorkBuddy: {Kind: provider.WorkBuddy, Pool: wbPool, Upstream: wbUp, StaticModels: server.WorkBuddyStaticModels()},
@@ -468,6 +495,7 @@ func main() {
 		provider.Raccoon:    {Kind: provider.Raccoon, Pool: rcPool, Upstream: rcUp, StaticModels: raccoon.StaticModels()},
 		provider.Loomy:      {Kind: provider.Loomy, Pool: lmPool, Upstream: lmUp, StaticModels: loomy.StaticModels()},
 		provider.GLM:        {Kind: provider.GLM, Pool: glmPool, Upstream: glmUp, StaticModels: glm.StaticModels()},
+		provider.Doubao:     {Kind: provider.Doubao, Pool: doubaoPool, Upstream: doubaoUp, StaticModels: doubao.StaticModels()},
 		// 注意：GLM **不**置 SingleAccount。
 		//
 		// 早期误判：以为「凭据轮换后不可人工恢复」就该按单账号处理。但
@@ -490,6 +518,7 @@ func main() {
 		provider.Raccoon:     {Kind: provider.Raccoon, Pool: rcPool, Upstream: rcUp, Scheduler: rcSch},
 		provider.Loomy:       {Kind: provider.Loomy, Pool: lmPool, Upstream: lmUp, Scheduler: lmSch},
 		provider.GLM:         {Kind: provider.GLM, Pool: glmPool, Upstream: glmUp, Scheduler: glmSch},
+		provider.Doubao:      {Kind: provider.Doubao, Pool: doubaoPool, Upstream: doubaoUp, Scheduler: doubaoSch},
 	}
 
 	appInst, err := app.New(app.Options{
@@ -515,6 +544,8 @@ func main() {
 	qwSch.SetRefreshObserver(func(uid string, ok bool, msg string) { appInst.NotifyRefresh("qwenwork", uid, ok, msg) })
 	glmSch.SetCheckinObserver(func(r scheduler.CheckinResult) { appInst.NotifyCheckin("glm", r) })
 	glmSch.SetRefreshObserver(func(uid string, ok bool, msg string) { appInst.NotifyRefresh("glm", uid, ok, msg) })
+	doubaoSch.SetCheckinObserver(func(r scheduler.CheckinResult) { appInst.NotifyCheckin("doubao", r) })
+	doubaoSch.SetRefreshObserver(func(uid string, ok bool, msg string) { appInst.NotifyRefresh("doubao", uid, ok, msg) })
 
 	// HTTP handler：OpenAI 端点 + Web UI + 管理 API
 	sub, err := fs.Sub(webFS, "web")
@@ -579,6 +610,7 @@ func main() {
 			provider.QwenWork.String():    {qwUp.HTTP, qwUp.StreamHTTP},
 			// glm 两个 client 都要传（同启动路径的理由：SetTransportProxy 新建 Transport）
 			provider.GLM.String(): {glmUp.HTTP, glmUp.StreamHTTP},
+			provider.Doubao.String(): {doubaoUp.HTTP, doubaoUp.StreamHTTP},
 		})
 	})
 	compat.SetAPIKeySource(inner.CurrentAPIKey) // 面板改 API-Key 后，兼容层立即跟随
@@ -644,6 +676,10 @@ func main() {
 	// 漏了**不会报错**——只表现为「该渠道的自动签到/保活从不运行」，
 	// 而手工触发（面板按钮 / RunCheckinNow）仍然可用，极难发现。
 	go glmSch.Run(sctx)
+	// ⚠️ 新增渠道时必须在这里补 Run()（R34）。
+	// 豆包的调度器是空配置（不签到不保活），但仍要挂上：
+	// 漏掉不会报错，只表现为「该渠道的一切定时任务从不运行」，极难发现。
+	go doubaoSch.Run(sctx)
 
 	// 积分自动刷新覆盖全部渠道：
 	// - workbuddyai / qoder 无签到活动，不自动刷就会一直显示旧值或 0；
@@ -655,6 +691,7 @@ func main() {
 	appInst.StartCreditAutoRefresh(sctx, []provider.Kind{
 		// 旧 Qoder 渠道已下线：不自动刷积分/token（避免周期性 token refresh failed 噪音）
 		provider.WorkBuddy, provider.WorkBuddyAI, provider.TraeWork, provider.QoderCN, provider.QoderCOM, provider.QwenWork, provider.GLM,
+		provider.Doubao,
 		provider.MonkeyCode,
 		provider.Raccoon,
 		provider.Loomy,

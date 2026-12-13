@@ -34,6 +34,10 @@ const (
 	Loomy    Kind = "loomy"
 	TraeCode Kind = "traecode" // Trae 代码版：与 TraeWork 同一上游、共用账号，function=solo_agent
 	GLM      Kind = "glm"      // 智谱清言（chatglm.cn 网页版私有接口，凭据为 chatglm_refresh_token）
+	// Doubao 豆包（www.doubao.com 网页版私有接口）：凭据是浏览器会话 Cookie
+	// （sessionid/sessionid_ss/sid_tt/uid_tt），**无 token、无 refresh 端点**。
+	// 上游只读额度接口可校验凭据；签到领取有服务端防猛点保护，故只做状态查询。
+	Doubao Kind = "doubao"
 )
 
 func (k Kind) String() string { return string(k) }

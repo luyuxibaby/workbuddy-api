@@ -56,9 +56,10 @@
         </div>
         <!-- 中间弹性空白由 flex:1 撑开 -->
         <div class="pa-spacer"></div>
-        <!-- 右组：渠道添加五列 grid，整体靠右；固定两行
+        <!-- 右组：渠道添加五列 grid，整体靠右；固定三行
              行1 = WorkBuddyCN | QoderCN | TraeWork | MonkeyCode | Loomy
-             行2 = WorkBuddyAI | QoderCOM | 千问办公 | 小浣熊 | 智谱清言 -->
+             行2 = WorkBuddyAI | QoderCOM | 千问办公 | 小浣熊 | 智谱清言
+             行3 = 豆包 -->
         <!-- 旧 Qoder 渠道已下线（代码保留，仅删界面入口） -->
         <div class="pa-group pa-right">
           <button class="btn primary" id="btnAddWB" style="grid-column:1;grid-row:1">＋ WorkBuddyCN</button>
@@ -71,6 +72,7 @@
           <button class="btn primary alt qwenwork" id="btnAddQwen" style="grid-column:3;grid-row:2">＋ 千问办公</button>
           <button class="btn primary alt raccoon" id="btnAddRaccoon" style="grid-column:4;grid-row:2">＋ 小浣熊</button>
           <button class="btn primary alt glm" id="btnAddGLM" style="grid-column:5;grid-row:2" title="体验渠道：仅文本对话，不支持工具调用/多模态">＋ 智谱清言</button>
+          <button class="btn primary alt doubao" id="btnAddDoubao" style="grid-column:1;grid-row:3" title="体验渠道：仅文本对话，不支持工具调用/多模态；签到需在豆包桌面端手动领取">＋ 豆包</button>
         </div>
       </div>
     </div>
@@ -263,6 +265,66 @@
     </div>
     <div class="modal-actions">
       <button class="btn small" id="btnGLMCancel">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- 豆包登录弹层（自动捕获会话 Cookie；手工粘贴为兜底） -->
+<div class="overlay hidden" id="doubaoOverlay">
+  <div class="modal modal-wide">
+    <div class="modal-title">添加 豆包 账号</div>
+    <div class="modal-body settings-body">
+
+      <!-- 风险与能力边界告知：本渠道为体验性质，务必先读 -->
+      <div class="glm-warn">
+        <div class="glm-warn-title">⚠️ 使用前必读（体验渠道）</div>
+        <ol>
+          <li><b>本渠道仅供体验</b>，不作为日常主力渠道。</li>
+          <li><b>WEB 逆向渠道一旦改版很容易触发风控导致封号</b>，请用小号，勿用主力账号。</li>
+          <li><b>仅能文本对话</b>：不支持工具调用（tool_calls）、不支持多模态（图片输入）；
+              对话会在您的豆包账号中留痕。</li>
+          <li><b>签到需在豆包桌面端手动领取</b>：网页会话直接调签到接口会被服务端风控拦截
+              （710010702），并会「吃掉当天机会」——本工具只<b>只读查询</b>签到状态，不代领。</li>
+        </ol>
+      </div>
+
+      <!-- 自动路径 -->
+      <div class="cfg-section" id="doubaoAuto">
+        <div class="cfg-heading">自动登录</div>
+        <ol class="glm-steps">
+          <li>已为你打开一个**独立的浏览器窗口**（不影响你日常浏览器的登录态）。</li>
+          <li>在那个窗口里正常登录豆包（扫码 / 手机号均可）。</li>
+          <li>登录完成后**无需任何操作**，这里会自动捕获凭据并添加账号。</li>
+        </ol>
+        <div class="hint" id="doubaoStatus">正在启动浏览器…</div>
+        <div class="hint">每个账号使用独立的浏览器环境，所以可以连续添加多个豆包账号，互不干扰。</div>
+      </div>
+
+      <!-- 手工兜底 -->
+      <div class="cfg-section">
+        <div class="cfg-heading">
+          <span class="btn small" id="btnDoubaoToggleManual" style="cursor:pointer">手工方式（自动失败时用）</span>
+        </div>
+        <div id="doubaoManual" class="hidden">
+          <ol class="glm-steps">
+            <li>在自己浏览器打开 <a href="https://www.doubao.com/chat/" target="_blank" rel="noopener noreferrer">doubao.com</a> 并登录。</li>
+            <li>按 <code>F12</code> → <code>Application</code> → <code>Cookies</code> → <code>https://www.doubao.com</code>。</li>
+            <li>复制 <code>sessionid</code>（以及 <code>sessionid_ss</code> / <code>sid_tt</code> / <code>uid_tt</code>）拼成
+                <code>name=value; name=value</code> 形式，粘贴到下面。</li>
+          </ol>
+          <input id="doubaoCookieInput" class="input grow" spellcheck="false"
+                 placeholder="粘贴整条 Cookie，如 sessionid=…; sessionid_ss=…; sid_tt=…; uid_tt=…" autocomplete="off">
+          <div class="hint" style="margin-top:6px">
+            <button class="btn small primary" id="btnDoubaoSubmit">验证并添加</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="hint" id="doubaoErr" style="color:var(--danger)"></div>
+      <div class="hint">凭据只保存在本机 <code>auths/</code> 目录，不会外传。豆包凭据**无刷新机制**，失效后需重新登录。</div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn small" id="btnDoubaoCancel">关闭</button>
     </div>
   </div>
 </div>

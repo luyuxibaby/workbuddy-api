@@ -391,14 +391,16 @@ function renderTopbar() {
 }
 
 // 渠道显示名与 CSS 短类名（后端 group / 费率 channel 均为 provider.Kind）。
-const CH_LABEL = { workbuddy: "WorkBuddyCN", workbuddyai: "WorkBuddyAI", traework: "TraeWork", traecode: "TraeCode", qoder: "Qoder", qodercn: "QoderCN", qodercom: "QoderCOM", qwenwork: "千问办公", glm: "智谱清言", monkeycode: "MonkeyCode", raccoon: "小浣熊", loomy: "Loomy" };
-const CH_CLASS = { workbuddy: "wb", workbuddyai: "wbai", traework: "trae", traecode: "traecode", qoder: "qoder", qodercn: "qodercn", qodercom: "qodercom", qwenwork: "qwenwork", glm: "glm", monkeycode: "monkeycode", raccoon: "raccoon", loomy: "loomy" };
+const CH_LABEL = { workbuddy: "WorkBuddyCN", workbuddyai: "WorkBuddyAI", traework: "TraeWork", traecode: "TraeCode", qoder: "Qoder", qodercn: "QoderCN", qodercom: "QoderCOM", qwenwork: "千问办公", glm: "智谱清言", doubao: "豆包", monkeycode: "MonkeyCode", raccoon: "小浣熊", loomy: "Loomy" };
+const CH_CLASS = { workbuddy: "wb", workbuddyai: "wbai", traework: "trae", traecode: "traecode", qoder: "qoder", qodercn: "qodercn", qodercom: "qodercom", qwenwork: "qwenwork", glm: "glm", doubao: "doubao", monkeycode: "monkeycode", raccoon: "raccoon", loomy: "loomy" };
 const chLabel = (k) => CH_LABEL[k] || "WorkBuddy";
 const chClass = (k) => CH_CLASS[k] || "wb";
 // 不支持显式签到（手动按钮）的渠道：
 // WorkBuddy 国际版不提供手动签到，而是自动对话保活领日活奖励；
-// 千问办公无签到活动；MonkeyCode / 小浣熊 / Loomy 均无签到端点。
-const NO_EXPLICIT_CHECKIN = new Set(["workbuddyai", "qwenwork", "monkeycode", "raccoon", "loomy"]);
+// 千问办公无签到活动；MonkeyCode / 小浣熊 / Loomy 均无签到端点；
+// 豆包的签到领取端点有服务端防猛点保护（710010702），网页会话直接领取会
+// 「吃掉当天机会」，故本工具只做只读状态查询，不提供领取按钮。
+const NO_EXPLICIT_CHECKIN = new Set(["workbuddyai", "qwenwork", "monkeycode", "raccoon", "loomy", "doubao"]);
 const noExplicitCheckin = (g) => NO_EXPLICIT_CHECKIN.has(g);
 // 导入型渠道：凭据由本机已登录的官方客户端提供，没有浏览器登录流程（见 internal/app/import_local.go）。
 const IMPORT_LOCAL_CHANNELS = new Set(["monkeycode", "raccoon", "loomy"]);
@@ -408,8 +410,9 @@ const isImportLocal = (ch) => IMPORT_LOCAL_CHANNELS.has(ch);
 // 小浣熊两个集合都命中 —— 弹窗里同时给「浏览器授权登录」与「从客户端导入」两个动作。
 const PROTOCOL_LOGIN_CHANNELS = new Set(["raccoon"]);
 const hasProtocolLogin = (ch) => PROTOCOL_LOGIN_CHANNELS.has(ch);
-// 无手动签到渠道的状态文案：国际版是「自动领日活奖励」，千问办公为「无签到」。
-const NO_CHECKIN_TAG = { workbuddyai: "自动领日活奖励" };
+// 无手动签到渠道的状态文案：国际版是「自动领日活奖励」，千问办公为「无签到」，
+// 豆包是「桌面端领取」（本工具只查状态，不代领）。
+const NO_CHECKIN_TAG = { workbuddyai: "自动领日活奖励", doubao: "桌面端领取" };
 const noCheckinText = (g) => NO_CHECKIN_TAG[g] || "无签到";
 // 无积分概念的渠道：积分区域显示「不适用」，并隐藏刷新积分/明细入口。
 // 当前所有渠道都有积分概念，故为空集；机制保留以备将来接入匿名通道。
@@ -569,11 +572,18 @@ function renderAccounts() {
     const noCheckin = noExplicitCheckin(a.group); // 无显式签到，签到按钮灰掉
     const noCheckinTitle = a.group === "workbuddyai"
       ? "无需手动签到：定时自动对话保活并领取日活奖励"
-      : `${groupName} 不支持手动签到`;
+      : (a.group === "doubao"
+        ? "豆包签到需在豆包桌面端手动领取（网页会话直接领取会被服务端风控拦截并吃掉当天机会）"
+        : `${groupName} 不支持手动签到`);
 
+    // 豆包：签到标签改为「点击查询签到状态」（只读）。
+    // 理由见 noCheckinTitle —— 本工具不代领，只把状态展示出来。
+    const isDoubao = a.group === "doubao";
     const checkinTag = a.last_checkin_at
       ? `<span class="tag ${a.last_checkin_ok ? "ok" : "bad"}">${a.last_checkin_ok ? "签到成功" : "签到失败"}</span>`
-      : (noCheckin ? `<span class="tag neutral" title="${esc(noCheckinTitle)}">${noCheckinText(a.group)}</span>` : '<span class="tag neutral">未签到</span>');
+      : (isDoubao
+        ? `<span class="tag neutral link" title="点击查询豆包签到状态（只读，不代领）" onclick="doubaoCheckinStatus('${a.uid}')">查签到状态</span>`
+        : (noCheckin ? `<span class="tag neutral" title="${esc(noCheckinTitle)}">${noCheckinText(a.group)}</span>` : '<span class="tag neutral">未签到</span>'));
 
     const disabledClass = a.disabled ? " disabled" : "";
     const disableIcon = a.disabled ? "▶" : "⏸";
@@ -1015,6 +1025,18 @@ async function checkin(uid) {
   } catch (e) { toast(e.message); }
 }
 
+// 豆包签到状态查询（**只读**）。
+//
+// 豆包的签到领取端点有服务端防猛点保护（710010702）：纯网页会话直接领取会
+// 「吃掉当天机会」——之后连豆包桌面端也签不了。故本工具只展示状态，
+// 领取动作由用户在豆包桌面端手动完成。
+async function doubaoCheckinStatus(uid) {
+  try {
+    const r = await api("/api/account/doubao_checkin_status", { uid });
+    toast(r.message || "豆包签到状态查询完成");
+  } catch (e) { toast(e.message); }
+}
+
 async function refreshOne(uid) {
   try {
     const r = await api("/api/account/refresh", { uid });
@@ -1280,6 +1302,7 @@ const NO_CHECKIN_LOGIN_HINT = {
   raccoon: "（凭据来自本机已登录的小浣熊客户端；access_token 约 2 小时，本工具会自动续期）",
   loomy: "（凭据来自本机已登录的 Loomy 客户端；上游无续期接口，约 14 天后需重新登录并再次导入）",
   glm: "（登录后请按下方指引复制 refresh_token 粘贴回来）",
+  doubao: "（豆包凭据是浏览器会话 Cookie，无续期机制；签到需在豆包桌面端手动领取）",
 };
 function promptLogin(channel) {
   pendingChannel = channel;
@@ -1477,6 +1500,85 @@ async function submitGLMToken() {
     refreshFees();
   } catch (e) {
     $("glmErr").textContent = e.message || "验证失败";
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// ---------- 豆包登录（自动捕获会话 Cookie，手工粘贴为兜底） ----------
+// 自动路径：workbuddy-api 拉起独立 profile 的浏览器 → 用户扫码登录 → CDP 捕获 Cookie。
+// 豆包凭据是**浏览器会话 Cookie**（sessionid / sessionid_ss / sid_tt / uid_tt），
+// 无 token、无 refresh 端点 —— 失效只能重新登录。
+let doubaoPoll = null;
+
+function startDoubaoLogin() {
+  $("doubaoErr").textContent = "";
+  $("doubaoStatus").textContent = "正在启动浏览器…";
+  $("doubaoManual").classList.add("hidden");
+  $("doubaoAuto").classList.remove("hidden");
+  $("doubaoOverlay").classList.remove("hidden");
+  api("/api/login/doubao_auto", {})
+    .then(() => {
+      $("doubaoStatus").textContent = "浏览器已打开，请在其中扫码登录豆包…";
+      startDoubaoPoll();
+    })
+    .catch((e) => {
+      $("doubaoStatus").textContent = "";
+      $("doubaoErr").textContent = (e.message || "启动失败") + "（可展开下方手工方式）";
+      $("doubaoManual").classList.remove("hidden");
+    });
+}
+
+function startDoubaoPoll() {
+  stopDoubaoPoll();
+  doubaoPoll = setInterval(async () => {
+    try {
+      const st = await api("/api/login/doubao_auto_status");
+      if (st.status === "success") {
+        stopDoubaoPoll();
+        $("doubaoStatus").textContent = `✅ 已添加账号：${st.nickname || st.uid}`;
+        toast("豆包账号已添加");
+        await loadState();
+        refreshFees();
+        setTimeout(() => $("doubaoOverlay").classList.add("hidden"), 1200);
+      } else if (st.status === "failed") {
+        stopDoubaoPoll();
+        $("doubaoStatus").textContent = "";
+        $("doubaoErr").textContent = (st.error || "登录失败") + "（可展开下方手工方式）";
+        $("doubaoManual").classList.remove("hidden");
+      } else if (st.status === "cancelled" || st.status === "idle") {
+        stopDoubaoPoll();
+      }
+    } catch (e) { /* 忽略瞬时错误 */ }
+  }, 2000);
+}
+
+function stopDoubaoPoll() {
+  if (doubaoPoll) { clearInterval(doubaoPoll); doubaoPoll = null; }
+}
+
+function cancelDoubaoLogin() {
+  stopDoubaoPoll();
+  api("/api/login/doubao_auto_cancel", {}).catch(() => {});
+  $("doubaoOverlay").classList.add("hidden");
+}
+
+// 手工兜底：粘贴整条 Cookie 串
+async function submitDoubaoCookie() {
+  const cookie = ($("doubaoCookieInput").value || "").trim();
+  if (!cookie) { $("doubaoErr").textContent = "请粘贴 Cookie"; return; }
+  const btn = $("btnDoubaoSubmit");
+  btn.disabled = true;
+  $("doubaoErr").textContent = "验证中…";
+  try {
+    await api("/api/login/doubao_cookie", { cookie });
+    stopDoubaoPoll();
+    $("doubaoOverlay").classList.add("hidden");
+    toast("豆包账号已添加");
+    await loadState();
+    refreshFees();
+  } catch (e) {
+    $("doubaoErr").textContent = e.message || "验证失败";
   } finally {
     btn.disabled = false;
   }
@@ -1889,6 +1991,10 @@ function bind() {
   $("btnAddRaccoon").onclick = () => promptLogin("raccoon");
   $("btnAddLoomy").onclick = () => promptLogin("loomy");
   $("btnAddGLM").onclick = () => startGLMLogin();
+  $("btnAddDoubao").onclick = () => startDoubaoLogin();
+  $("btnDoubaoSubmit").onclick = submitDoubaoCookie;
+  $("btnDoubaoCancel").onclick = cancelDoubaoLogin;
+  $("btnDoubaoToggleManual").onclick = () => $("doubaoManual").classList.toggle("hidden");
   $("btnGLMSubmit").onclick = submitGLMToken;
   $("btnGLMCancel").onclick = cancelGLMLogin;
   $("btnGLMToggleManual").onclick = () => $("glmManual").classList.toggle("hidden");
