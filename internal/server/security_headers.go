@@ -86,12 +86,58 @@ func SecurityHeaders(next http.Handler, logf func(format string, args ...any)) h
 		// 记录访问日志：包一层 ResponseWriter 捕获状态码与字节数。
 		// 只记元数据（路径/状态/耗时/大小），**不记请求体与响应体** ——
 		// 里面含提示词与模型输出。
+		//
+		// ⚠️ **写操作额外记来源**（Referer + UA 摘要）：本地服务无鉴权时，
+		// 「谁删了账号」这类问题只能靠日志定位 —— 面板页面发起的删除与
+		// 脚本/其它程序发起的删除，在路径上完全一样。
+		// UA 只记前 40 字符（够区分浏览器/脚本），不记完整指纹。
+		//
+		// 失败的操作**更要记**（如删不存在的账号、凭据失效）—— 那正是
+		// 需要溯源的时刻。
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		start := time.Now()
 		next.ServeHTTP(rec, r)
 		logf("access %s %s status=%d bytes=%d dur=%s", r.Method, r.URL.Path,
 			rec.status, rec.bytes, time.Since(start).Round(time.Millisecond))
+		if isMutatingMethod(r.Method) {
+			logf("mutate %s %s status=%d from=%s ua=%s", r.Method, r.URL.Path,
+				rec.status, shortReferer(r.Referer()), shortUA(r.UserAgent()))
+		}
 	})
+}
+
+// isMutatingMethod 报告该方法是否会改变服务端状态。
+func isMutatingMethod(m string) bool {
+	switch m {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	}
+	return false
+}
+
+// shortReferer 取 Referer 的来源部分（去查询串与片段，限长）。
+func shortReferer(ref string) string {
+	if ref == "" {
+		return "-"
+	}
+	if i := strings.IndexAny(ref, "?#"); i >= 0 {
+		ref = ref[:i]
+	}
+	if len(ref) > 60 {
+		ref = ref[:60]
+	}
+	return ref
+}
+
+// shortUA 取 UA 前 40 字符（够区分浏览器/脚本，不留完整指纹）。
+func shortUA(ua string) string {
+	if ua == "" {
+		return "-"
+	}
+	if len(ua) > 40 {
+		return ua[:40]
+	}
+	return ua
 }
 
 // wantsHTML 判断本次请求是否可能返回一个 HTML 文档。

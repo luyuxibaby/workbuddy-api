@@ -1161,14 +1161,42 @@ async function toggleDisable(uid, currentlyDisabled) {
   });
 }
 
+// 删除账号的防误触状态。
+//
+// 为什么需要：删除是**不可逆**操作（直接删 auth 文件），而账号卡片上的
+// ✕ 与确认弹层的「确定」挨得很近 —— 一次误点 + 一次误按回车就丢号。
+// 实测（2026-12-13）面板上出现 3 个账号在 6 秒内被连续删除的记录。
+//
+// 规则：
+//   - 同一账号 10 秒内重复删除 → 直接拦下（防连点/脚本重放）；
+//   - 30 秒内的**第 2 个及以后**账号删除 → 确认文案升级为强警示。
+let _removeGuard = { lastUid: "", lastAt: 0, recent: 0, recentAt: 0 };
+
 function removeAcct(uid) {
-  confirmDialog("确定删除该账号？删除后需重新登录。", async () => {
+  const now = Date.now();
+  // 同一账号 10 秒内重复删除 → 直接拦下（连点/脚本重放）。
+  if (_removeGuard.lastUid === uid && now - _removeGuard.lastAt < 10000) {
+    toast("刚刚已对该账号执行过删除，请勿连续操作", 4000);
+    return;
+  }
+  // 30 秒窗口内的连续删除计数（窗口外的重置为 1）。
+  const recent = (now - _removeGuard.recentAt < 30000) ? _removeGuard.recent + 1 : 1;
+
+  const msg = recent >= 2
+    ? `⚠️ 正在连续删除账号（30 秒内第 ${recent} 个）。删除会直接清除本机凭据文件且不可恢复，确认要继续吗？`
+    : "确定删除该账号？删除后需重新登录。";
+  confirmDialog(msg, async () => {
     try {
       await api("/api/account/remove", { uid });
       toast("账号已删除");
       loadState();
     } catch (e) { toast(e.message); }
   });
+
+  _removeGuard.lastUid = uid;
+  _removeGuard.lastAt = now;
+  _removeGuard.recent = recent;
+  _removeGuard.recentAt = now;
 }
 
 // ---------- 批量操作 ----------
