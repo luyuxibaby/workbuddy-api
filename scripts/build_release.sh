@@ -25,12 +25,25 @@
 #
 # 环境要求：Go 在 PATH 中；build/windows/icon.ico 与
 # cmd/workbuddy-api/rsrc_windows_amd64.syso 已生成（见 build/ICON_README.md）。
+#
+# ## 直接产出到安装目录
+#
+#   OUT_DIR='D:\Program Files\workbuddy-api' bash scripts/build_release.sh
+#
+# 产物会**直接落在安装目录**（省掉「构建到 dist/ 再手动复制」）。
+# ⚠️ Windows 下**运行中的 exe 被独占锁定**，直接覆盖会报
+# "The process cannot access the file because it is being used by another process"。
+# 故脚本会先探测目标是否被占用并提示停服务 —— 别等构建到一半才失败。
 
 set -euo pipefail
 
 TARGET="${1:-windows-amd64}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+
+# 输出目录：默认 dist/；用 OUT_DIR 环境变量可**直接产出到安装目录**
+# （如 OUT_DIR='D:\Program Files\workbuddy-api'），省掉手动复制。
+OUT_DIR="${OUT_DIR:-dist}"
 
 case "$TARGET" in
   windows-amd64)  GOOS=windows GOARCH=amd64 CGO_ENABLED=0 ;;
@@ -42,7 +55,7 @@ case "$TARGET" in
   *) echo "未知目标: $TARGET" >&2; exit 2 ;;
 esac
 
-OUT="dist/workbuddy-api"
+OUT="${OUT_DIR}/workbuddy-api"
 case "$GOOS" in windows) OUT="${OUT}.exe" ;; esac
 
 # Windows GUI 子系统：-H windowsgui 让它不弹控制台窗口。
@@ -53,7 +66,16 @@ LDFLAGS="-s -w"
 echo "构建 $GOOS/$GOARCH → $OUT"
 echo "  ldflags: $LDFLAGS  (含 -trimpath，剥除本机绝对路径)"
 
-mkdir -p dist
+# 目标被运行中的进程占用时，Windows 会拒绝覆盖 —— 先探测并给出可执行的提示，
+# 而不是让 go build 在最后一步才失败（那时已经把依赖编译完了，白等）。
+if [ -f "$OUT" ] && ! ( : > "$OUT" ) 2>/dev/null; then
+  echo "!! 目标文件被占用（多半是服务正在运行）：$OUT" >&2
+  echo "   请先停止 workbuddy-api 再构建，例如：" >&2
+  echo "     taskkill //F //IM workbuddy-api.exe" >&2
+  exit 1
+fi
+
+mkdir -p "$OUT_DIR"
 GOOS="$GOOS" GOARCH="$GOARCH" CGO_ENABLED="$CGO_ENABLED" \
   go build -trimpath -ldflags "$LDFLAGS" -o "$OUT" ./cmd/workbuddy-api
 
